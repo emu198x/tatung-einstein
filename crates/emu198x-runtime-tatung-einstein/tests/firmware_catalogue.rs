@@ -1,5 +1,5 @@
+use emu198x_runtime_tatung_einstein::{EinsteinRuntime, Model, ROM_FIRMWARE_ID};
 use emu198x_shell::{FamilyRuntime, FirmwareImage, FirmwareSet, MachineCore};
-use runtime_tatung_einstein::{EinsteinRuntime, Model, ROM_FIRMWARE_ID};
 
 #[test]
 fn single_model_catalogue_builds_the_existing_profile() {

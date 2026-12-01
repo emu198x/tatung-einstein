@@ -16,7 +16,7 @@
 
 use std::path::PathBuf;
 
-use machine_tatung_einstein::Einstein;
+use emu198x_machine_tatung_einstein::Einstein;
 
 /// TMS9918 palette entry 15. The power-on backdrop is entry 0, which is
 /// transparent, so white cannot appear unless the firmware ran.

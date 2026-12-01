@@ -1,8 +1,8 @@
 //! The runtime keyboard must reach the MOS disk boot route, not just core tests.
 use std::{env, fs, path::PathBuf};
 
+use emu198x_runtime_tatung_einstein::{EinsteinRuntime, Model};
 use emu198x_shell::{HeadlessSession, InputEvent, MachineCore, MediaImage, MediaKind, MediaSet};
-use runtime_tatung_einstein::{EinsteinRuntime, Model};
 
 // One track, ten 512-byte sectors, with an original MOS boot header in sector 0.
 fn marker_disk() -> Vec<u8> {

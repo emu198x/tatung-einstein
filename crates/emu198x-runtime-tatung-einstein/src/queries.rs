@@ -1,7 +1,7 @@
 //! Family-owned query surface for the Einstein runtime.
 
+use emu198x_machine_tatung_einstein::Einstein;
 use emu198x_shell::{QueryError, QueryResult, SessionQueryProvider};
-use machine_tatung_einstein::Einstein;
 use serde_json::json;
 
 use crate::runtime::EinsteinRuntime;

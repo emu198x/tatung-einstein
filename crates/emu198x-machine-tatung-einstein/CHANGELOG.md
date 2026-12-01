@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- First release under the `emu198x-machine-tatung-einstein` name. Until now the crate was
+  `machine-tatung-einstein`, versioned with the Emu198x suite and unpublished.
+
 ### Fixed
 
 - Remove the fictional NTSC machine configuration; the Einstein TC-01 is a

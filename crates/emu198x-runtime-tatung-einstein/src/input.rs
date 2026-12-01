@@ -14,8 +14,8 @@
 //! (which snap a pot to its extreme) and `fire`. One [`ControllerCache`]
 //! mirror per port re-applies the whole stick via the machine's setters.
 
+use emu198x_machine_tatung_einstein::{Einstein, Modifier};
 use emu198x_shell::InputEvent;
-use machine_tatung_einstein::{Einstein, Modifier};
 
 const POT_MIN: u8 = 0x00;
 const POT_CENTRE: u8 = 0x80;

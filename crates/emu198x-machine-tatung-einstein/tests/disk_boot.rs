@@ -9,7 +9,7 @@
 use std::env;
 use std::fs;
 
-use machine_tatung_einstein::{Einstein, Modifier};
+use emu198x_machine_tatung_einstein::{Einstein, Modifier};
 
 #[test]
 #[ignore = "FIXTURE: needs the Einstein MOS and a bootable CPCEMU .dsk — run with --ignored"]

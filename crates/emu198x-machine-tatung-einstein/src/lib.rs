@@ -1,7 +1,7 @@
 //! Tatung Einstein TC-01 machine wiring.
 //!
 //! Fresh-write against the workspace pin-driven bus pattern (RULES.md
-//! rule 6). The donor at `Emu198x-Oldest/crates/machine-tatung-einstein`
+//! rule 6). The donor at `Emu198x-Oldest/crates/emu198x-machine-tatung-einstein`
 //! used the deprecated `emu_core::Bus` callback and could not port
 //! directly; this file uses it as a system spec — memory map, ROM page-out,
 //! AY-driven keyboard, I/O port routing — but the

@@ -1,5 +1,5 @@
 //! Malformed DSK input must fail before replacing a mounted disk.
-use machine_tatung_einstein::Einstein;
+use emu198x_machine_tatung_einstein::Einstein;
 
 fn disk(extended: bool) -> Vec<u8> {
     let mut d = vec![0; 0x600];

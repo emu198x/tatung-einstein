@@ -1,11 +1,11 @@
 //! Runtime wrapper for the Tatung Einstein.
 
+use emu198x_machine_tatung_einstein::Einstein;
 use emu198x_shell::{
     AudioPacket, CapabilitySet, ControlCommand, FirmwareSet, FramePacket, HostIo, MachineCore,
     MachineError, MachineProfile, MachineTime, MediaSet, PixelFormat, ResetKind, RunResult,
     StopReason,
 };
-use machine_tatung_einstein::Einstein;
 
 use crate::input::apply_input_event;
 use crate::profiles::{Model, ROM_FIRMWARE_ID, profile_for};

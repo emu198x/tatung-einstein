@@ -4,7 +4,7 @@ use std::env;
 use std::fs;
 use std::path::PathBuf;
 
-use machine_tatung_einstein::Einstein;
+use emu198x_machine_tatung_einstein::Einstein;
 
 fn bios_path() -> Option<PathBuf> {
     if let Ok(p) = env::var("EMU198X_EINSTEIN_BIOS") {

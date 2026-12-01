@@ -1,5 +1,5 @@
+use emu198x_runtime_tatung_einstein::{EinsteinRuntime, Model};
 use emu198x_shell::{MachineCore, MachineError, MediaImage, MediaKind, MediaSet, ResetKind};
-use runtime_tatung_einstein::{EinsteinRuntime, Model};
 
 const SECTOR_SIZE: usize = 512;
 

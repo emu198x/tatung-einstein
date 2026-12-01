@@ -6,8 +6,8 @@
 //! SG-1000 / Game Boy shape: a borrowing envelope for encode (no clone), an
 //! owning envelope for decode.
 
+use emu198x_machine_tatung_einstein::Einstein;
 use emu198x_shell::{MachineCore, MachineError, MachineTime};
-use machine_tatung_einstein::Einstein;
 use serde::{Deserialize, Serialize};
 
 use crate::runtime::EinsteinRuntime;

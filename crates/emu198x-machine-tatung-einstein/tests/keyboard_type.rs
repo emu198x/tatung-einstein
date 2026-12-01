@@ -11,7 +11,7 @@ use std::env;
 use std::fs;
 use std::path::PathBuf;
 
-use machine_tatung_einstein::Einstein;
+use emu198x_machine_tatung_einstein::Einstein;
 
 fn rom() -> Option<Vec<u8>> {
     if let Ok(p) = env::var("EMU198X_EINSTEIN_BIOS") {
