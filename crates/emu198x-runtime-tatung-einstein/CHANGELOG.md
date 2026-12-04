@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.48.9] - 2026-12-04
+
+### Fixed
+
+- Use the Einstein board that resets the sound chip and floppy controller when the MOS accesses the software-reset ports.
+
+## [0.48.8] - 2026-12-02
+
 ### Changed
 
 - First release under the `emu198x-runtime-tatung-einstein` name. Until now the crate was
