@@ -13,7 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Use the Einstein board that resets the sound chip and floppy controller when the MOS accesses the software-reset ports.
 
-## [0.48.8] - 2026-12-02
+## [0.48.8] - 2026-12-01
 
 ### Changed
 
