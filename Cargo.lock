@@ -205,7 +205,7 @@ dependencies = [
 
 [[package]]
 name = "emu198x-machine-tatung-einstein"
-version = "0.48.8"
+version = "0.48.9"
 dependencies = [
  "emu198x-gi-ay-3-8910",
  "emu198x-test-skip",
@@ -221,7 +221,7 @@ dependencies = [
 
 [[package]]
 name = "emu198x-runtime-tatung-einstein"
-version = "0.48.8"
+version = "0.48.9"
 dependencies = [
  "emu198x-machine-tatung-einstein",
  "emu198x-shell",
