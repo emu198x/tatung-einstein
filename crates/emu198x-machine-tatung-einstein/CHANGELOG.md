@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.48.9](https://github.com/emu198x/tatung-einstein/compare/emu198x-machine-tatung-einstein-v0.48.8...emu198x-machine-tatung-einstein-v0.48.9) - 2026-12-04
+
+### Fixed
+
+- *(einstein)* reset the PSG and FDC through SFTRST
+
 ### Changed
 
 - First release under the `emu198x-machine-tatung-einstein` name. Until now the crate was
