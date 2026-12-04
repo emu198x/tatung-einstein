@@ -436,8 +436,19 @@ impl Einstein {
         self.psg.set_port_b_input(columns);
     }
 
+    // TC01 Hardware Manual §§3.2.4 and 3.2.6: SFTRST resets both chips.
+    fn reset_sound_and_disk_controller(&mut self) {
+        self.psg.reset();
+        // The WD177x datasheet specifies a Restore after the reset pulse.
+        self.fdc.reset();
+    }
+
     fn io_read(&mut self, port: u16) -> u8 {
         match port as u8 {
+            0x00 | 0x01 | 0x04 | 0x05 => {
+                self.reset_sound_and_disk_controller();
+                0xff
+            }
             0x02 => {
                 // AY data read. The keyboard hangs off the AY's I/O ports
                 // (port A = row select, port B = column data), so refresh
@@ -484,7 +495,8 @@ impl Einstein {
     fn io_write(&mut self, port: u16, value: u8) {
         match port as u8 {
             // AY register select on $02 write, data write on $03 (the AY
-            // data *read* is on $02). $00-$01 are the system reset latch.
+            // data *read* is on $02). A2 is ignored for the reset ports.
+            0x00 | 0x01 | 0x04 | 0x05 => self.reset_sound_and_disk_controller(),
             0x02 => self.psg.select_register(value),
             0x03 => {
                 if let Some(w) = &mut self.ay_watch {
@@ -1015,6 +1027,32 @@ mod tests {
             0xF0,
             "release preserves the output latch"
         );
+    }
+
+    #[test]
+    fn software_reset_ports_reset_both_psg_and_fdc() {
+        for port in [0x00, 0x01, 0x04, 0x05, 0xab00, 0xff05] {
+            for read in [false, true] {
+                let mut sys = Einstein::new(trap_rom());
+                sys.io_write(0x02, 8);
+                sys.io_write(0x03, 0x0f);
+                sys.io_write(0x1a, 7);
+                assert_eq!((sys.io_read(0x02), sys.io_read(0x1a)), (15, 7));
+
+                if read {
+                    assert_eq!(sys.io_read(port), 0xff);
+                } else {
+                    sys.io_write(port, 0xa5);
+                }
+
+                sys.io_write(0x02, 8);
+                assert_eq!(
+                    (sys.io_read(0x02), sys.io_read(0x1a)),
+                    (0, 1),
+                    "software reset at port {port:#06x}, read={read}"
+                );
+            }
+        }
     }
 
     #[test]
