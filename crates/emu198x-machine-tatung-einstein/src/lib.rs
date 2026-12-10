@@ -39,17 +39,13 @@
 //!
 //! ⚠ Whether a *read* of `$24` toggles is **not settled** by the manual, which
 //! describes the latch as responding to an output port being addressed. The
-//! current read-toggles behaviour is inherited and unverified — see
-//! `verification.md` M6.
+//! current read-toggles behaviour is inherited and unverified.
 //!
 //! # Sources
 //!
 //! - **[HW]** — Tatung EINSTEIN TC01 Service Manual. Section numbers below
 //!   refer to it. Held for private reference only: it is named here by title
 //!   alone, with no link, filename or identifier, and must stay that way.
-//! - Claim-by-claim status, including what is verified, corroborated,
-//!   contradicted or unsourced:
-//!   `reference/by-system/tatung-einstein/verification.md`.
 //!
 //! # I/O map
 //!
@@ -73,10 +69,10 @@
 //! | `$30-$37` | PIO |
 //! | `$38-$3F` | ADC |
 //!
-//! Every port below sits in its documented block. ⚠ **Six decoded blocks are
+//! Every port below sits in its documented block. ⚠ **Five decoded blocks are
 //! not implemented**: PCI (`$10-$17`), the ADC-interrupt mask (`$21`), ALPH
-//! (`$22`), the fire-button-interrupt mask (`$25`), PIO (`$30-$37`) and the
-//! ADC (`$38-$3F`).
+//! (`$22`), the fire-button-interrupt mask (`$25`) and PIO (`$30-$37`). The
+//! ADC block (`$38-$3F`) is implemented as an ADC0844 at `$38` only.
 //!
 //! ⚠ An earlier version of this comment claimed `$24` was the only port
 //! address printed anywhere in the manual, and marked the rest
@@ -84,8 +80,7 @@
 //! names it listed as evidence — `KYBDINTMSK`, `ADCINTMSK`, `DRSEL`, `VDP`,
 //! `FDC`, `PSG`, `CTC` — are the device names the decode documentation
 //! assigns. OCR had dropped the addresses beside them, so the surviving half
-//! read as prose. See
-//! `reference/by-system/tatung-einstein/verification.md`.
+//! read as prose.
 //!
 //! | Port  | R/W   | Function                                       |
 //! |-------|-------|------------------------------------------------|
@@ -407,8 +402,7 @@ impl Einstein {
             // returns is NOT documented. An 8K device in a socket decoded
             // across 16K would mirror; an unpopulated second socket leaves the
             // bus undriven. Both are plausible and neither is stated, so this
-            // returns $FF and the ambiguity is recorded rather than hidden —
-            // see reference/by-system/tatung-einstein/verification.md, M5.
+            // returns $FF and the ambiguity is recorded rather than hidden.
             self.rom.get(addr as usize).copied().unwrap_or(0xFF)
         } else {
             self.ram[addr as usize]
