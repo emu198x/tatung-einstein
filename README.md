@@ -39,6 +39,9 @@ They model the TC-01 as the source describes it. The source does not
 distinguish board or chip revisions, and I have not checked whether any
 revision behaves differently.
 
+The runtime recognises the ROMs in MAME's `einstein` set by checksum, so it
+finds them in the ROM directory as zips or loose files under any name.
+
 ## Using it
 
 ```rust
