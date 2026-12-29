@@ -83,6 +83,7 @@ pub(crate) fn decode(runtime: &mut EinsteinRuntime, bytes: &[u8]) -> Result<(), 
     let mut machine = snapshot.machine;
     if let Some(machine) = &mut machine {
         machine.cpu_mut().rehydrate_walker_sequence();
+        machine.finish_restore();
     }
     runtime.set_machine(machine);
     Ok(())

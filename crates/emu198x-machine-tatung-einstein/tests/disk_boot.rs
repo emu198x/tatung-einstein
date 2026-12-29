@@ -64,8 +64,10 @@ fn ctrl_break_loads_from_real_disk() {
         .filter(|event| !event.write && event.port == 0x1b)
         .count();
     assert!(fdc_commands > 0, "Ctrl-BREAK should issue WD1770 commands");
+    // The first sector alone is 512 bytes. The MOS goes on to the rest only if
+    // the seek that follows ends with the status it expects.
     assert!(
-        disk_bytes >= 512,
-        "Ctrl-BREAK should transfer at least one complete disk sector; got {disk_bytes} bytes"
+        disk_bytes > 4096,
+        "Ctrl-BREAK should load the operating system, not just one sector; got {disk_bytes} bytes"
     );
 }

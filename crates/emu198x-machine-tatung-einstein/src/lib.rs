@@ -121,7 +121,7 @@
 
 use emu198x_gi_ay_3_8910::{Ay3_8910, AyWriteRecord, AyWriteWatch};
 use emu198x_ti_tms9918::{Tms9918, VdpRegion};
-use emu198x_western_digital_wd1770::{Disk, Wd1770};
+use emu198x_western_digital_wd1770::{Disk, HeadTiming, Wd1770};
 use emu198x_z80_cadence::Z80Machine;
 use emu198x_zilog_z80::{BusOp, Z80};
 use serde::{Deserialize, Serialize};
@@ -268,6 +268,19 @@ pub struct Einstein {
     ay_watch: Option<AyWriteWatch>,
 }
 
+/// Give the floppy controller a WD1770's motor and head times. The MOS needs
+/// them: after a seek it accepts only a status showing the motor up to speed.
+/// Saved states leave them out.
+fn set_fdc_timing(fdc: &mut Wd1770) {
+    fdc.set_head_timing(HeadTiming::wd1770((CPU_CLOCK_HZ / 1000) as u32));
+}
+
+fn new_fdc() -> Wd1770 {
+    let mut fdc = Wd1770::default();
+    set_fdc_timing(&mut fdc);
+    fdc
+}
+
 impl Einstein {
     /// Create a new PAL Einstein TC-01 with the given 8 KB X-TAL MOS ROM.
     #[must_use]
@@ -284,7 +297,7 @@ impl Einstein {
             kbd_int_enabled: false,
             kbd_int_pending: false,
             ctc_reg: 0,
-            fdc: Wd1770::default(),
+            fdc: new_fdc(),
             adc: Adc0844::new(),
             fire: [false; 2],
             cpu_tstates: 0,
@@ -296,6 +309,14 @@ impl Einstein {
             io_trace: None,
             ay_watch: None,
         }
+    }
+
+    /// Re-apply what a saved state does not carry: the floppy controller's
+    /// motor and head times, and how far round the disk has turned. Call after
+    /// deserialising.
+    pub fn finish_restore(&mut self) {
+        set_fdc_timing(&mut self.fdc);
+        self.fdc.set_disk_position(self.cpu_tstates);
     }
 
     /// Run one frame and return T-states consumed.
@@ -940,6 +961,9 @@ mod tests {
         rom
     }
 
+    /// Long enough for any disk command: three seconds.
+    const DISK_WAIT: u32 = 3 * CPU_CLOCK_HZ as u32;
+
     #[test]
     fn pal_frame_runs_one_vdp_frame_of_4mhz_tstates() {
         let mut sys = Einstein::new(trap_rom());
@@ -1151,14 +1175,10 @@ mod tests {
 
         sys.io_write(0x23, 0x01); // drive 0, side 0
         sys.io_write(0x18, 0x00); // restore
-        for _ in 0..128 {
-            sys.fdc.tick();
-        }
+        sys.fdc.run(DISK_WAIT);
         sys.io_write(0x1A, 1); // sector register = 1
         sys.io_write(0x18, 0x80); // read sector
-        for _ in 0..128 {
-            sys.fdc.tick();
-        }
+        sys.fdc.run(DISK_WAIT);
         assert_ne!(sys.io_read(0x18) & 0x02, 0, "DRQ should be raised");
         assert_eq!(sys.io_read(0x1B), 0xAA, "first sector byte");
         let mut last = 0;
@@ -1213,9 +1233,7 @@ mod tests {
         let mut sys = Einstein::new(bios);
         sys.io_write(0x1A, 1);
         sys.io_write(0x18, 0x80); // read sector, no disk inserted
-        for _ in 0..128 {
-            sys.fdc.tick();
-        }
+        sys.fdc.run(DISK_WAIT);
         let status = sys.io_read(0x18);
         assert_ne!(status & 0x10, 0, "record-not-found should be set");
         assert_eq!(status & 0x01, 0, "command should have finished");
@@ -1267,15 +1285,11 @@ mod tests {
         sys.io_write(0x23, 0x01); // drive 0, side 0
         sys.io_write(0x1B, 3); // data register = target track
         sys.io_write(0x18, 0x10); // seek
-        for _ in 0..128 {
-            sys.fdc.tick();
-        }
+        sys.fdc.run(DISK_WAIT);
         assert_eq!(sys.io_read(0x19), 3, "seeked to track 3");
         sys.io_write(0x1A, 7); // sector register = ID 7
         sys.io_write(0x18, 0x80); // read sector
-        for _ in 0..128 {
-            sys.fdc.tick();
-        }
+        sys.fdc.run(DISK_WAIT);
         let expected = 3u8 ^ (7 << 4) ^ 0x5A;
         for i in 0..512 {
             assert_eq!(sys.io_read(0x1B), expected, "byte {i} of track 3 sector 7");
@@ -1286,5 +1300,23 @@ mod tests {
     fn cpc_dsk_rejects_non_dsk() {
         let mut sys = Einstein::new(vec![0u8; 0x2000]);
         assert!(sys.insert_cpc_dsk(0, b"not a disk image at all").is_err());
+    }
+
+    /// The MOS reads the status after a seek and wants bits 7 and 5 set, the
+    /// motor on and up to speed, with bits 4, 3 and 0 clear. Anything else is
+    /// "Disc: Bad Data!".
+    #[test]
+    fn a_seek_leaves_the_status_the_mos_waits_for() {
+        let mut fresh = Einstein::new(vec![0; 8192]);
+        let mut restored: Einstein =
+            postcard::from_bytes(&postcard::to_allocvec(&fresh).expect("encode")).expect("decode");
+        restored.finish_restore();
+        for machine in [&mut fresh, &mut restored] {
+            machine.io_write(0x1B, 1);
+            machine.io_write(0x18, 0x11);
+            assert_eq!(machine.io_read(0x18) & 1, 1, "busy while the head moves");
+            machine.fdc.run(DISK_WAIT);
+            assert_eq!(machine.io_read(0x18) & 0xB9, 0xA0);
+        }
     }
 }
