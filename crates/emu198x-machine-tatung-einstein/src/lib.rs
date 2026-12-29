@@ -899,6 +899,36 @@ fn parse_cpc_dsk(dsk: &[u8]) -> Result<Disk, String> {
     )
 }
 
+/// One captured I/O port access, for the debug trace.
+#[derive(Debug, Clone, Copy)]
+pub struct IoEvent {
+    /// CPU program counter at the time of the access.
+    pub pc: u16,
+    /// I/O port (low 8 bits of the address bus).
+    pub port: u8,
+    /// Byte written, or byte returned on a read.
+    pub value: u8,
+    /// `true` for `OUT`, `false` for `IN`.
+    pub write: bool,
+}
+
+impl Einstein {
+    /// Write one byte through the bus (RAM accepts it; ROM ignores it).
+    pub fn poke(&mut self, addr: u16, value: u8) {
+        self.mem_write(addr, value);
+    }
+
+    /// Start (or restart) the I/O port-access trace.
+    pub fn start_io_trace(&mut self) {
+        self.io_trace = Some(Vec::new());
+    }
+
+    /// Stop tracing and return the captured I/O events.
+    pub fn take_io_trace(&mut self) -> Vec<IoEvent> {
+        self.io_trace.take().unwrap_or_default()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1256,35 +1286,5 @@ mod tests {
     fn cpc_dsk_rejects_non_dsk() {
         let mut sys = Einstein::new(vec![0u8; 0x2000]);
         assert!(sys.insert_cpc_dsk(0, b"not a disk image at all").is_err());
-    }
-}
-
-/// One captured I/O port access, for the debug trace.
-#[derive(Debug, Clone, Copy)]
-pub struct IoEvent {
-    /// CPU program counter at the time of the access.
-    pub pc: u16,
-    /// I/O port (low 8 bits of the address bus).
-    pub port: u8,
-    /// Byte written, or byte returned on a read.
-    pub value: u8,
-    /// `true` for `OUT`, `false` for `IN`.
-    pub write: bool,
-}
-
-impl Einstein {
-    /// Write one byte through the bus (RAM accepts it; ROM ignores it).
-    pub fn poke(&mut self, addr: u16, value: u8) {
-        self.mem_write(addr, value);
-    }
-
-    /// Start (or restart) the I/O port-access trace.
-    pub fn start_io_trace(&mut self) {
-        self.io_trace = Some(Vec::new());
-    }
-
-    /// Stop tracing and return the captured I/O events.
-    pub fn take_io_trace(&mut self) -> Vec<IoEvent> {
-        self.io_trace.take().unwrap_or_default()
     }
 }
