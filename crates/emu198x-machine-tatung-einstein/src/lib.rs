@@ -395,10 +395,14 @@ impl Einstein {
             return;
         }
         self.feed_interrupt_pins();
-        for half_cycle in 0..2 * quiet {
-            self.cpu.tick();
-            let request = self.cpu.bus_request();
+        let end = 2 * quiet;
+        let mut ran = 0;
+        while ran < end {
+            let left = u32::try_from(end - ran).unwrap_or(u32::MAX);
+            let (half_cycles, request) = self.cpu.run_to_bus(left);
+            ran += u64::from(half_cycles);
             if matches!(request, Some(BusOp::IoRead | BusOp::IoWrite)) {
+                let half_cycle = ran - 1;
                 self.catch_up((half_cycle / 2) as u32);
                 self.cadence_hc += half_cycle + 1;
                 self.handle_bus(request);
