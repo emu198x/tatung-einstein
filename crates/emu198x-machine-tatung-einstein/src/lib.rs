@@ -125,7 +125,6 @@ use emu198x_western_digital_wd1770::{Disk, HeadTiming, Wd1770};
 use emu198x_z80_cadence::Z80Machine;
 use emu198x_zilog_z80::{BusOp, Z80};
 use serde::{Deserialize, Serialize};
-use serde_big_array::BigArray;
 
 // Einstein's Z80A runs at 4 MHz; the TMS9918A dot clock is 5.369318 MHz.
 // That ratio (≈1.342, *not* 3:2) is what makes the Einstein different from
@@ -204,6 +203,22 @@ impl Adc0844 {
     }
 }
 
+/// Saves the boxed RAM exactly as the plain array was saved.
+mod boxed_ram {
+    use serde::{Deserializer, Serializer};
+    use serde_big_array::BigArray;
+
+    pub fn serialize<S: Serializer>(ram: &[u8; 65536], serializer: S) -> Result<S::Ok, S::Error> {
+        BigArray::serialize(ram, serializer)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Box<[u8; 65536]>, D::Error> {
+        BigArray::deserialize(deserializer).map(Box::new)
+    }
+}
+
 /// Tatung Einstein TC-01 machine.
 ///
 /// CPU, VDP, PSG, FDC (with any inserted disks), RAM, ROM, and the keyboard /
@@ -216,8 +231,10 @@ pub struct Einstein {
     vdp: Tms9918,
     psg: Ay3_8910,
     rom: Vec<u8>,
-    #[serde(with = "BigArray")]
-    ram: [u8; 65536],
+    /// On the heap: a debug build copies a machine several times to load a
+    /// saved state, and 64 KB each time overflows a 2 MB stack on Windows.
+    #[serde(with = "boxed_ram")]
+    ram: Box<[u8; 65536]>,
     /// `$0000-$7FFF` returns ROM at reset [HW §3.2.2 — A15 gating]; any
     /// access to `$24` toggles this and exposes the 64 KB RAM underneath.
     rom_paged_in: bool,
@@ -290,7 +307,7 @@ impl Einstein {
             vdp: Tms9918::new(VdpRegion::Pal),
             psg: Ay3_8910::new(AY_CLOCK_HZ, AY_SAMPLE_RATE, AY_SAMPLES_PER_FRAME),
             rom,
-            ram: [0; 65536],
+            ram: Box::new([0; 65536]),
             rom_paged_in: true,
             keyboard: [0xFF; NUM_KEY_ROWS],
             extra_keys: 0xFF,
