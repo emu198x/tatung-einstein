@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.49.1](https://github.com/emu198x/tatung-einstein/compare/emu198x-runtime-tatung-einstein-v0.49.0...emu198x-runtime-tatung-einstein-v0.49.1) - 2026-12-30
+
+### Fixed
+
+- load disks on the Tatung Einstein
+
+### Performance
+
+- run the Einstein with 34% less processor time
+
 ## [0.49.0](https://github.com/emu198x/tatung-einstein/compare/emu198x-runtime-tatung-einstein-v0.48.9...emu198x-runtime-tatung-einstein-v0.49.0) - 2026-12-22
 
 ### Added
