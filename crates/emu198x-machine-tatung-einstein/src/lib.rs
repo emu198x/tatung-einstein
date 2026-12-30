@@ -346,7 +346,7 @@ impl Einstein {
         let cap = start + 160_000;
         let mut frame_complete = false;
         while !frame_complete && self.cpu_tstates < cap {
-            self.advance_tstates(1);
+            self.run_ahead(cap - self.cpu_tstates);
             frame_complete = self.vdp_frame_wrapped;
         }
         if frame_complete {
@@ -364,8 +364,62 @@ impl Einstein {
         self.advance_tstates(1);
     }
 
-    fn handle_bus(&mut self) {
-        match self.cpu.bus_request() {
+    /// Advance up to `limit` T-states, and at least one: the Z80 alone until
+    /// the VDP could finish a frame, or until it uses a port. The chips then
+    /// catch up with it. The result is the same as that many
+    /// [`Self::tick_tstate`]s.
+    ///
+    /// No chip drives `/IRQ` by itself: the keyboard request only changes
+    /// through a port, or between frames.
+    fn run_ahead(&mut self, limit: u64) {
+        let quiet = self.quiet_tstates().min(limit);
+        if quiet == 0 || self.cadence_hc % 2 != 0 {
+            self.tick_tstate();
+            return;
+        }
+        self.feed_interrupt_pins();
+        for half_cycle in 0..2 * quiet {
+            self.cpu.tick();
+            let request = self.cpu.bus_request();
+            if matches!(request, Some(BusOp::IoRead | BusOp::IoWrite)) {
+                self.catch_up((half_cycle / 2) as u32);
+                self.cadence_hc += half_cycle + 1;
+                self.handle_bus(request);
+                // The rest of this T-state, as the cadence has it.
+                if half_cycle % 2 == 0 {
+                    self.advance_halfcycles(1);
+                } else {
+                    self.tick_chips();
+                }
+                return;
+            }
+            self.handle_bus(request);
+        }
+        self.catch_up(quiet as u32);
+        self.cadence_hc += 2 * quiet;
+    }
+
+    /// How many T-states can pass before the one in which the VDP could
+    /// finish a frame.
+    fn quiet_tstates(&self) -> u64 {
+        let dots = i64::from(self.vdp.quiet_dots());
+        (((dots + 1) * CPU_CLOCK_HZ - 1 - self.vdp_accum) / VDP_CLOCK_HZ) as u64
+    }
+
+    /// Bring the chips up to the Z80, `tstates` ahead of them.
+    fn catch_up(&mut self, tstates: u32) {
+        self.fdc.run(tstates);
+        let accum = self.vdp_accum + i64::from(tstates) * VDP_CLOCK_HZ;
+        self.vdp_accum = accum % CPU_CLOCK_HZ;
+        self.vdp_frame_wrapped = self.vdp.run((accum / CPU_CLOCK_HZ) as u32);
+        let psg = u32::from(self.psg_phase) + tstates;
+        self.psg_phase = (psg % 2) as u8;
+        self.psg.run(psg / 2);
+        self.cpu_tstates += u64::from(tstates);
+    }
+
+    fn handle_bus(&mut self, request: Option<BusOp>) {
+        match request {
             Some(BusOp::MemRead) => {
                 self.cpu.data_in = self.mem_read(self.cpu.addr);
             }
@@ -792,7 +846,8 @@ impl Z80Machine for Einstein {
 
     fn tick_cpu_and_bus(&mut self) {
         self.cpu.tick();
-        self.handle_bus();
+        let request = self.cpu.bus_request();
+        self.handle_bus(request);
     }
 
     fn tick_chips(&mut self) {
@@ -953,6 +1008,144 @@ impl Einstein {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Letting the Z80 run ahead must never show. Each random program is raced
+    /// against the same machine stepped one T-state at a time.
+    #[test]
+    fn running_ahead_matches_stepping_every_chip() {
+        let (mut frames, mut interrupts, mut heard, mut commands) = (0, 0, 0, 0);
+        for seed in 1..=12_u64 {
+            let mut state = 0x5EED_3713 * seed;
+            let mut rng = move |n: u64| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state >> 20) % n
+            };
+            let rom = random_rom(&mut rng);
+            let make = || {
+                let mut einstein = Einstein::new(rom.clone());
+                // The same program either side of port $24.
+                einstein.ram[..rom.len()].copy_from_slice(&rom);
+                if seed % 3 != 0 {
+                    let data = (0..40 * 10 * 512_u32).map(|n| (n ^ (n >> 8)) as u8);
+                    einstein.insert_disk(0, data.collect(), 10, 512, 1);
+                }
+                einstein
+            };
+            let (mut ahead, mut stepped) = (make(), make());
+            for turn in 0..900 {
+                let limit = [1 + rng(8), 1 + rng(300), 1 + rng(9_000)][rng(3) as usize];
+                let target = ahead.cpu_tstates + limit;
+                // The keyboard's request, which `run_frame` raises.
+                if rng(4) == 0 && stepped.kbd_int_enabled {
+                    (ahead.kbd_int_pending, stepped.kbd_int_pending) = (true, true);
+                    interrupts += 1;
+                }
+                (ahead.vdp_frame_wrapped, stepped.vdp_frame_wrapped) = (false, false);
+                while ahead.cpu_tstates < target && !ahead.vdp_frame_wrapped {
+                    ahead.run_ahead(target - ahead.cpu_tstates);
+                }
+                while stepped.cpu_tstates < target && !stepped.vdp_frame_wrapped {
+                    stepped.tick_tstate();
+                }
+                assert_eq!(
+                    (ahead.cpu_tstates, ahead.vdp_frame_wrapped, ahead.cadence_hc),
+                    (
+                        stepped.cpu_tstates,
+                        stepped.vdp_frame_wrapped,
+                        stepped.cadence_hc
+                    ),
+                    "seed {seed}, turn {turn}: where it stopped"
+                );
+                assert!(
+                    postcard::to_allocvec(&ahead).expect("saves")
+                        == postcard::to_allocvec(&stepped).expect("saves"),
+                    "seed {seed}, turn {turn}: saved state"
+                );
+                assert!(
+                    ahead.framebuffer() == stepped.framebuffer(),
+                    "seed {seed}, turn {turn}: picture"
+                );
+                commands += u32::from(stepped.fdc.quiet_cycles() != u32::MAX);
+                if stepped.vdp_frame_wrapped || rng(20) == 0 {
+                    frames += u32::from(stepped.vdp_frame_wrapped);
+                    let sound = stepped.take_audio_buffer();
+                    assert_eq!(ahead.take_audio_buffer(), sound);
+                    heard += sound.iter().filter(|&&sample| sample != 0.0).count();
+                }
+            }
+            let pc = stepped.cpu.regs.pc;
+            assert!(pc < 0x2000, "seed {seed} left its program: {pc:04X}");
+        }
+        assert!(
+            frames > 60 && interrupts > 200 && heard > 10_000 && commands > 40,
+            "too little: {frames} frames, {interrupts} interrupts, {heard} samples, {commands} commands"
+        );
+    }
+
+    /// Random use of the VDP, PSG, disk controller and paging port, with
+    /// delays and HALTs, under interrupts whose handler reads port $20.
+    fn random_rom(rng: &mut impl FnMut(u64) -> u64) -> Vec<u8> {
+        fn out(code: &mut Vec<u8>, port: u8, value: u8) {
+            code.extend([0x3E, value, 0xD3, port]); // LD A,value : OUT (port),A
+        }
+        let mut rom = vec![0; 0x2000];
+        rom[..3].copy_from_slice(&[0xC3, 0x40, 0x00]); // JP $0040
+        // LD SP,$F000 : LD A,$1E : LD I,A : IM 2
+        let mut code = vec![0x31, 0x00, 0xF0, 0x3E, 0x1E, 0xED, 0x47, 0xED, 0x5E];
+        for value in [0xE0, 0x81] {
+            out(&mut code, 0x09, value); // Display and VDP interrupt on
+        }
+        out(&mut code, 0x20, 0); // Keyboard interrupt on
+        out(&mut code, 0x23, 1); // Drive 0
+        code.push(0xFB); // EI
+        let start = 0x40 + code.len() as u16;
+        while code.len() < 0x1A00 {
+            match rng(16) {
+                0 | 1 => out(&mut code, 0x08, rng(256) as u8), // VRAM
+                2 | 3 => {
+                    // A VDP register or address
+                    let register = rng(8) as u8;
+                    let value = if register == 1 {
+                        0x60 | rng(4) as u8
+                    } else {
+                        rng(256) as u8
+                    };
+                    let command = [0x80 | register, rng(0x80) as u8][rng(2) as usize];
+                    out(&mut code, 0x09, value);
+                    out(&mut code, 0x09, command);
+                }
+                4 | 5 => {
+                    out(&mut code, 0x02, rng(16) as u8); // A PSG register
+                    out(&mut code, 0x03, rng(256) as u8);
+                }
+                6 | 7 => {
+                    let port = [0x02, 0x08, 0x09, 0x18, 0x1B, 0x20, 0x28][rng(7) as usize];
+                    code.extend([0xDB, port, 0x32, rng(256) as u8, 0xE0]);
+                }
+                8 | 12 => {
+                    // Track, sector and data, then a disk command
+                    out(&mut code, 0x1A, rng(10) as u8);
+                    out(&mut code, 0x1B, rng(40) as u8);
+                    let command = [0x00, 0x10, 0x50, 0x80, 0x88, 0xA0, 0xC0, 0xD0];
+                    out(&mut code, 0x18, command[rng(8) as usize] | rng(4) as u8);
+                }
+                9 => out(&mut code, 0x24, 0),                    // Page
+                10 => out(&mut code, 0x20, (rng(4) == 0) as u8), // Mask
+                11 => code.push(0xFB),                           // EI
+                // LD B,n : DJNZ
+                _ => code.extend([0x06, 1 + rng(255) as u8, 0x10, 0xFE]),
+            }
+        }
+        let [lo, hi] = start.to_le_bytes();
+        code.extend([0xC3, lo, hi]);
+        rom[0x40..0x40 + code.len()].copy_from_slice(&code);
+        // PUSH AF : IN A,($20) : POP AF : EI : RETI
+        rom[0x1D00..0x1D07].copy_from_slice(&[0xF5, 0xDB, 0x20, 0xF1, 0xFB, 0xED, 0x4D]);
+        rom[0x1EF7..0x1EF9].copy_from_slice(&[0x00, 0x1D]);
+        rom
+    }
 
     fn trap_rom() -> Vec<u8> {
         let mut rom = vec![0u8; 0x2000];
