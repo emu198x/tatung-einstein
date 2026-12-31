@@ -6,12 +6,16 @@
 //! SG-1000 / Game Boy shape: a borrowing envelope for encode (no clone), an
 //! owning envelope for decode.
 
-use emu198x_machine_tatung_einstein::Einstein;
+use emu198x_machine_tatung_einstein::{Einstein, EinsteinBeforeCtc};
 use emu198x_shell::{MachineCore, MachineError, MachineTime};
 use serde::{Deserialize, Serialize};
 
 use crate::runtime::EinsteinRuntime;
 
+/// Bumped to 8 when the machine gained a Z80 CTC, timed ADC conversions, and
+/// the ADC and fire-button interrupts. Version 7 still loads: see
+/// [`EinsteinBeforeCtc`].
+///
 /// Bumped to 7 when the WD1770 began pacing its data bytes: it carries the
 /// byte time and the countdown to the next byte.
 ///
@@ -22,11 +26,14 @@ use crate::runtime::EinsteinRuntime;
 /// Bumped to 5 when the fictional NTSC configuration and its serialised region
 /// field were removed. The TC-01 is a PAL-only machine; accepting a version-4
 /// payload would decode the following fields at the wrong offsets.
-const SNAPSHOT_VERSION: u16 = 7;
+const SNAPSHOT_VERSION: u16 = 8;
+
+/// The last version whose machine had no CTC.
+const VERSION_BEFORE_CTC: u16 = 7;
 
 /// Borrowing envelope used during encode — avoids cloning the live machine.
 #[derive(Serialize)]
-struct EinsteinRuntimeSnapshotRefV5<'a> {
+struct EinsteinRuntimeSnapshotRef<'a> {
     version: u16,
     time: u64,
     model_id: &'a str,
@@ -35,15 +42,15 @@ struct EinsteinRuntimeSnapshotRefV5<'a> {
 
 /// Owning envelope used during decode.
 #[derive(Deserialize)]
-struct EinsteinRuntimeSnapshotV5 {
+struct EinsteinRuntimeSnapshot<M> {
     version: u16,
     time: u64,
     model_id: String,
-    machine: Option<Einstein>,
+    machine: Option<M>,
 }
 
 pub(crate) fn encode(runtime: &EinsteinRuntime) -> Result<Vec<u8>, MachineError> {
-    let snapshot = EinsteinRuntimeSnapshotRefV5 {
+    let snapshot = EinsteinRuntimeSnapshotRef {
         version: SNAPSHOT_VERSION,
         time: runtime.time().get(),
         model_id: runtime.model().model_id(),
@@ -60,16 +67,27 @@ pub(crate) fn decode(runtime: &mut EinsteinRuntime, bytes: &[u8]) -> Result<(), 
             reason: format!("decode failed: {reason}"),
         }
     })?;
-    if version != SNAPSHOT_VERSION {
-        return Err(MachineError::InvalidSnapshot {
-            reason: format!("unsupported snapshot version {version}; expected {SNAPSHOT_VERSION}"),
-        });
-    }
-    let snapshot: EinsteinRuntimeSnapshotV5 =
-        postcard::from_bytes(bytes).map_err(|reason| MachineError::InvalidSnapshot {
-            reason: format!("decode failed: {reason}"),
-        })?;
-    debug_assert_eq!(snapshot.version, SNAPSHOT_VERSION);
+    let snapshot = match version {
+        SNAPSHOT_VERSION => decode_as::<Einstein>(bytes)?,
+        VERSION_BEFORE_CTC => {
+            let old = decode_as::<EinsteinBeforeCtc>(bytes)?;
+            EinsteinRuntimeSnapshot {
+                version: old.version,
+                time: old.time,
+                model_id: old.model_id,
+                machine: old.machine.map(Einstein::from),
+            }
+        }
+        _ => {
+            return Err(MachineError::InvalidSnapshot {
+                reason: format!(
+                    "unsupported snapshot version {version}; \
+                     expected {VERSION_BEFORE_CTC} or {SNAPSHOT_VERSION}"
+                ),
+            });
+        }
+    };
+    debug_assert_eq!(snapshot.version, version);
     if snapshot.model_id != runtime.model().model_id() {
         return Err(MachineError::InvalidSnapshot {
             reason: format!(
@@ -87,6 +105,14 @@ pub(crate) fn decode(runtime: &mut EinsteinRuntime, bytes: &[u8]) -> Result<(), 
     }
     runtime.set_machine(machine);
     Ok(())
+}
+
+fn decode_as<M: for<'de> Deserialize<'de>>(
+    bytes: &[u8],
+) -> Result<EinsteinRuntimeSnapshot<M>, MachineError> {
+    postcard::from_bytes(bytes).map_err(|reason| MachineError::InvalidSnapshot {
+        reason: format!("decode failed: {reason}"),
+    })
 }
 
 #[cfg(test)]

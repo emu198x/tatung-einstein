@@ -24,7 +24,8 @@
 //! - **RAM:** 64 KB
 //! - **ROM:** 8 KB X-TAL MOS fitted, in a window decoding the lower 32 KB
 //!   (pageable) — [HW §1.2.1, §3.2.2]
-//! - **CTC:** Z80 CTC (channel 0 stubbed at port `$28`)
+//! - **CTC:** Z80 CTC at ports `$28-$2F`, clocked at 4 MHz with 2 MHz on the
+//!   first three trigger inputs
 //! - **Floppy:** WD1770 at ports `$18-$1B`, drive select at `$23`
 //!
 //! # Memory map
@@ -37,9 +38,9 @@
 //! copy the ROM into RAM. Writes always land in RAM regardless of the
 //! ROM-page state [HW §3.2.2].
 //!
-//! ⚠ Whether a *read* of `$24` toggles is **not settled** by the manual, which
-//! describes the latch as responding to an output port being addressed. The
-//! current read-toggles behaviour is inherited and unverified.
+//! A *read* of `$24` toggles too. The manual's text says only that addressing an
+//! output port does it, but its circuit diagram clocks the latch from the port
+//! decode alone, with neither `RD` nor `WR`.
 //!
 //! # Sources
 //!
@@ -69,9 +70,8 @@
 //! | `$30-$37` | PIO |
 //! | `$38-$3F` | ADC |
 //!
-//! Every port below sits in its documented block. ⚠ **Five decoded blocks are
-//! not implemented**: PCI (`$10-$17`), the ADC-interrupt mask (`$21`), ALPH
-//! (`$22`), the fire-button-interrupt mask (`$25`) and PIO (`$30-$37`). The
+//! Every port below sits in its documented block. ⚠ **Three decoded blocks are
+//! not implemented**: PCI (`$10-$17`), ALPH (`$22`) and PIO (`$30-$37`). The
 //! ADC block (`$38-$3F`) is implemented as an ADC0844 at `$38` only.
 //!
 //! ⚠ An earlier version of this comment claimed `$24` was the only port
@@ -92,20 +92,42 @@
 //! | `$18-$1B` | r/w | WD1770 floppy controller                     |
 //! | `$20` | read  | Modifier keys + clears the keyboard interrupt  |
 //! | `$20` | write | Keyboard interrupt mask (bit 0: 0 = enabled)   |
+//! | `$21` | write | ADC interrupt mask (bit 0: 0 = enabled)        |
 //! | `$23` | write | Floppy drive / side select                     |
 //! | `$24` | r/w   | ROM-bank toggle (read or write flips it)       |
-//! | `$28` | r/w   | Z80 CTC channel 0 (stub)                       |
+//! | `$25` | write | Fire-button interrupt mask (bit 0: 0 = enabled) |
+//! | `$28-$2F` | r/w | Z80 CTC channels 0-3, twice over             |
+//! | `$38` | r/w   | ADC result / start a conversion                |
 //!
 //! # Keyboard
 //!
 //! 8 × 8 matrix, active-low, hung off the AY-3-8910's I/O ports: the MOS
 //! drives the row-select lines on **port A** (R14, output) and reads the
-//! column data back on **port B** (R15, input). The scan runs from a
-//! ~50 Hz keyboard interrupt — a dedicated Z80-mode-2 vectored interrupt
-//! (vector `$F7`), enabled/masked by `$20` bit 0 and cleared by reading
-//! `$20`; that read also returns the GRAPH/CTRL/SHIFT modifier keys on
-//! bits 5-7. Without the interrupt the MOS detects a key but never scans
-//! the matrix to identify it.
+//! column data back on **port B** (R15, input). A key also requests an
+//! interrupt, masked by `$20` bit 0 and cleared by reading `$20`; that read
+//! also returns the GRAPH/CTRL/SHIFT modifier keys on bits 5-7. The X-TAL MOS
+//! 1.2 leaves the interrupt masked and polls the matrix.
+//!
+//! # Interrupts
+//!
+//! In order of priority [HW §3.2.8]. A request holds off everything below it.
+//!
+//! | Source | IM 2 vector | Masked by |
+//! |---|---|---|
+//! | Keyboard | `$08` | `$20` bit 0 |
+//! | CTC channels 0-3 | the vector written to channel 0, plus 0, 2, 4, 6 | the chip |
+//! | ADC, conversion finished | `$0A` | `$21` bit 0 |
+//! | PIO | not modelled | |
+//! | Either fire button held | `$0C` | `$25` bit 0 |
+//!
+//! The CTC and PIO supply their own vectors. A 74LS148 priority encoder makes
+//! the others: on the manual's circuit diagram its outputs `A2 A1 A0` drive
+//! `D3 D2 D1` through a buffer whose other inputs are grounded, and keyboard,
+//! ADC and fire button feed its inputs 3, 2 and 1.
+//! The X-TAL MOS 1.2 lays out its table at `$FB00` to match: four CTC entries
+//! from `$00`, four spare ones, then the PIO's from `$10`. MAME uses `$F7`,
+//! `$FB` and `$FD` instead, which the encoder can't produce, and which point at
+//! nothing in the MOS's table.
 //!
 //! # Clock model
 //!
@@ -124,7 +146,13 @@ use emu198x_ti_tms9918::{Tms9918, VdpRegion};
 use emu198x_western_digital_wd1770::{Disk, HeadTiming, Wd1770};
 use emu198x_z80_cadence::Z80Machine;
 use emu198x_zilog_z80::{BusOp, Z80};
+use emu198x_zilog_z80_ctc::Ctc;
 use serde::{Deserialize, Serialize};
+
+mod before_ctc;
+mod timer;
+pub use before_ctc::EinsteinBeforeCtc;
+use timer::CounterTimer;
 
 // Einstein's Z80A runs at 4 MHz; the TMS9918A dot clock is 5.369318 MHz.
 // That ratio (≈1.342, *not* 3:2) is what makes the Einstein different from
@@ -159,28 +187,64 @@ pub enum Modifier {
 /// conversion. Channels 1-4 carry joystick 1 X/Y and joystick 2 X/Y. The
 /// single-ended modes (`$04`-`$07`) read one channel; the differential and
 /// pseudo-differential modes combine a pair. Decode adapted from MAME's
-/// `adc0844` device; the 40 µs conversion is treated as instantaneous.
+/// `adc0844` device.
+///
+/// A write starts a conversion, and `INTR` marks its end until the next read or
+/// write. The service manual puts the conversion at under 40 µs (§1.2.1); like
+/// MAME, this takes all 40.
 #[derive(Clone, Serialize, Deserialize)]
 struct Adc0844 {
     /// Channel inputs `[joy1 X, joy1 Y, joy2 X, joy2 Y]`, 8-bit, centre `0x80`.
     channels: [u8; 4],
     /// Selected channel / mode — the low nibble of the last `$38` write.
     channel: u8,
+    /// T-states until the conversion under way ends, or 0.
+    converting: u8,
+    /// The last conversion's result.
+    result: u8,
+    /// The `INTR` pin, asserted.
+    finished: bool,
 }
+
+/// T-states an ADC0844 conversion takes: 40 µs.
+const CONVERSION_TSTATES: u8 = 160;
 
 impl Adc0844 {
     fn new() -> Self {
         Self {
             channels: [0x80; 4],
             channel: 0x0F,
+            converting: 0,
+            result: 0,
+            finished: false,
         }
     }
 
     fn write(&mut self, data: u8) {
         self.channel = data & 0x0F;
+        self.converting = CONVERSION_TSTATES;
+        self.finished = false;
     }
 
-    fn read(&self) -> u8 {
+    fn read(&mut self) -> u8 {
+        self.finished = false;
+        self.result
+    }
+
+    fn run(&mut self, tstates: u32) {
+        if self.converting == 0 {
+            return;
+        }
+        if u32::from(self.converting) > tstates {
+            self.converting -= tstates as u8;
+        } else {
+            self.converting = 0;
+            self.result = self.convert();
+            self.finished = true;
+        }
+    }
+
+    fn convert(&self) -> u8 {
         let ch = |i: usize| i32::from(self.channels[i]);
         let clamp = |v: i32| u8::try_from(v.clamp(0, 0xFF)).unwrap_or(0xFF);
         match self.channel {
@@ -219,6 +283,15 @@ mod boxed_ram {
     }
 }
 
+/// The devices that can interrupt the Z80, highest priority first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Device {
+    Keyboard,
+    Ctc,
+    Adc,
+    FireButton,
+}
+
 /// Tatung Einstein TC-01 machine.
 ///
 /// CPU, VDP, PSG, FDC (with any inserted disks), RAM, ROM, and the keyboard /
@@ -244,13 +317,18 @@ pub struct Einstein {
     /// active low. These sit outside the scanned matrix.
     extra_keys: u8,
     /// Whether the keyboard interrupt is enabled ($20 bit 0 = 0 enables).
-    /// The MOS scans the matrix from this interrupt's IM 2 handler.
     kbd_int_enabled: bool,
     /// Keyboard interrupt request, raised by the per-frame scan when a key
-    /// is down and cleared when the MOS reads $20 in its handler.
+    /// is down and cleared when software reads $20. The mask does not clear it.
     kbd_int_pending: bool,
-    /// CTC channel 0 stub.
-    ctc_reg: u8,
+    /// Whether the ADC interrupt is enabled ($21 bit 0 = 0 enables).
+    adc_int_enabled: bool,
+    /// Whether the fire-button interrupt is enabled ($25 bit 0 = 0 enables).
+    fire_int_enabled: bool,
+    /// Z80 CTC at ports $28-$2F.
+    ctc: CounterTimer,
+    /// The last opcode fetch was an `ED` prefix, so a `4D` next is a `RETI`.
+    prev_opcode_ed: bool,
     /// WD1770 floppy controller at ports $18-$1B (drive select at $23).
     fdc: Wd1770,
     /// ADC0844 analogue joystick port at `$38` (joystick X/Y axes).
@@ -313,7 +391,10 @@ impl Einstein {
             extra_keys: 0xFF,
             kbd_int_enabled: false,
             kbd_int_pending: false,
-            ctc_reg: 0,
+            adc_int_enabled: false,
+            fire_int_enabled: false,
+            ctc: CounterTimer::new(),
+            prev_opcode_ed: false,
             fdc: new_fdc(),
             adc: Adc0844::new(),
             fire: [false; 2],
@@ -345,11 +426,9 @@ impl Einstein {
     }
 
     pub fn run_frame(&mut self) -> u64 {
-        // The keyboard is serviced from a ~50 Hz interrupt: once per frame,
-        // if the interrupt is enabled and any matrix key is down, raise it.
-        // The MOS's IM 2 handler (vector $F7) then scans the matrix through
-        // the AY ports and clears the request by reading $20.
-        if self.kbd_int_enabled && self.keyboard.iter().any(|&row| row != 0xFF) {
+        // A held key sets the request latch, whether or not it is masked. The
+        // board does that on every system clock; once a frame stands in here.
+        if self.keyboard.iter().any(|&row| row != 0xFF) {
             self.kbd_int_pending = true;
         }
         // Run until the VDP completes a frame. The VDP is the timing anchor
@@ -369,6 +448,7 @@ impl Einstein {
         if frame_complete {
             self.frame_count += 1;
         }
+        self.ctc.settle();
         self.cpu_tstates - start
     }
 
@@ -382,12 +462,9 @@ impl Einstein {
     }
 
     /// Advance up to `limit` T-states, and at least one: the Z80 alone until
-    /// the VDP could finish a frame, or until it uses a port. The chips then
-    /// catch up with it. The result is the same as that many
-    /// [`Self::tick_tstate`]s.
-    ///
-    /// No chip drives `/IRQ` by itself: the keyboard request only changes
-    /// through a port, or between frames.
+    /// the VDP could finish a frame or a chip could interrupt, or until it uses
+    /// a port, accepts an interrupt or ends a handler. The chips then catch up
+    /// with it. The result is the same as that many [`Self::tick_tstate`]s.
     fn run_ahead(&mut self, limit: u64) {
         let quiet = self.quiet_tstates().min(limit);
         if quiet == 0 || self.cadence_hc % 2 != 0 {
@@ -401,7 +478,15 @@ impl Einstein {
             let left = u32::try_from(end - ran).unwrap_or(u32::MAX);
             let (half_cycles, request) = self.cpu.run_to_bus(left);
             ran += u64::from(half_cycles);
-            if matches!(request, Some(BusOp::IoRead | BusOp::IoWrite)) {
+            let reaches_a_chip = match request {
+                None | Some(BusOp::MemWrite) => false,
+                // Only the RETI that `handle_bus` watches for.
+                Some(BusOp::MemRead) => {
+                    self.prev_opcode_ed && self.cpu.m1 && self.mem_read(self.cpu.addr) == 0x4D
+                }
+                Some(BusOp::IoRead | BusOp::IoWrite | BusOp::IntAck) => true,
+            };
+            if reaches_a_chip {
                 let half_cycle = ran - 1;
                 self.catch_up((half_cycle / 2) as u32);
                 self.cadence_hc += half_cycle + 1;
@@ -421,15 +506,40 @@ impl Einstein {
     }
 
     /// How many T-states can pass before the one in which the VDP could
-    /// finish a frame.
+    /// finish a frame, or the CTC or ADC interrupt.
     fn quiet_tstates(&self) -> u64 {
         let dots = i64::from(self.vdp.quiet_dots());
-        (((dots + 1) * CPU_CLOCK_HZ - 1 - self.vdp_accum) / VDP_CLOCK_HZ) as u64
+        let vdp = (((dots + 1) * CPU_CLOCK_HZ - 1 - self.vdp_accum) / VDP_CLOCK_HZ) as u64;
+        let adc = match self.adc.converting {
+            0 => u64::MAX,
+            tstates => u64::from(tstates - 1),
+        };
+        vdp.min(adc).min(u64::from(self.ctc.quiet_clocks()))
+    }
+
+    /// The device whose interrupt the Z80 sees: the first in the chain that is
+    /// asking, unless one above it is being serviced.
+    fn interrupting_device(&self) -> Option<Device> {
+        if self.kbd_int_enabled && self.kbd_int_pending {
+            Some(Device::Keyboard)
+        } else if self.ctc.interrupt() {
+            Some(Device::Ctc)
+        } else if !self.ctc.lets_others_interrupt() {
+            None
+        } else if self.adc_int_enabled && self.adc.finished {
+            Some(Device::Adc)
+        } else if self.fire_int_enabled && self.fire.contains(&true) {
+            Some(Device::FireButton)
+        } else {
+            None
+        }
     }
 
     /// Bring the chips up to the Z80, `tstates` ahead of them.
     fn catch_up(&mut self, tstates: u32) {
         self.fdc.run(tstates);
+        self.ctc.pass(tstates);
+        self.adc.run(tstates);
         let accum = self.vdp_accum + i64::from(tstates) * VDP_CLOCK_HZ;
         self.vdp_accum = accum % CPU_CLOCK_HZ;
         self.vdp_frame_wrapped = self.vdp.run((accum / CPU_CLOCK_HZ) as u32);
@@ -442,7 +552,15 @@ impl Einstein {
     fn handle_bus(&mut self, request: Option<BusOp>) {
         match request {
             Some(BusOp::MemRead) => {
-                self.cpu.data_in = self.mem_read(self.cpu.addr);
+                let byte = self.mem_read(self.cpu.addr);
+                self.cpu.data_in = byte;
+                // The CTC watches opcode fetches for RETI, `ED 4D`.
+                if self.cpu.m1 {
+                    if self.prev_opcode_ed && byte == 0x4D {
+                        self.ctc.reti();
+                    }
+                    self.prev_opcode_ed = byte == 0xED;
+                }
             }
             Some(BusOp::MemWrite) => {
                 self.mem_write(self.cpu.addr, self.cpu.data);
@@ -473,10 +591,14 @@ impl Einstein {
                 self.io_write(self.cpu.addr, self.cpu.data);
             }
             Some(BusOp::IntAck) => {
-                // IM 2: the keyboard is the only interrupt source wired, so
-                // its Z80-daisy device supplies low vector byte $F7. The
-                // Z80 forms the handler address `(I << 8) | $F7`.
-                self.cpu.data_in = 0xF7;
+                self.cpu.data_in = match self.interrupting_device() {
+                    Some(Device::Keyboard) => 0x08,
+                    Some(Device::Ctc) => self.ctc.acknowledge(),
+                    Some(Device::Adc) => 0x0A,
+                    Some(Device::FireButton) => 0x0C,
+                    // The request went away before the Z80 answered it.
+                    None => 0xFF,
+                };
             }
             None => {}
         }
@@ -568,8 +690,7 @@ impl Einstein {
                 data
             }
             0x23 => 0x00,
-            // ADC0844 analogue joystick read ($38) — the selected channel's
-            // conversion.
+            // ADC0844 analogue joystick read ($38) — the last conversion.
             0x38 => self.adc.read(),
             // Reading $24 toggles the ROM in/out of $0000-$1FFF, exactly like
             // writing it — the MOS uses this to read RAM beneath the ROM.
@@ -577,7 +698,7 @@ impl Einstein {
                 self.rom_paged_in = !self.rom_paged_in;
                 0xFF
             }
-            0x28 => self.ctc_reg,
+            port @ 0x28..=0x2F => self.ctc.read(port & 0x03),
             _ => 0xFF,
         }
     }
@@ -598,14 +719,11 @@ impl Einstein {
             0x09 => self.vdp.write_control(value),
             0x18..=0x1B => self.fdc.write((port & 0x03) as u8, value),
             // $20 bit 0 masks the keyboard interrupt (0 = enabled).
-            0x20 => {
-                self.kbd_int_enabled = value & 0x01 == 0;
-                if !self.kbd_int_enabled {
-                    self.kbd_int_pending = false;
-                }
-            }
+            0x20 => self.kbd_int_enabled = value & 0x01 == 0,
+            // $21 and $25 do the same for the ADC and the fire buttons.
+            0x21 => self.adc_int_enabled = value & 0x01 == 0,
+            0x25 => self.fire_int_enabled = value & 0x01 == 0,
             // $24 toggles the ROM bank at $0000-$1FFF between ROM and RAM.
-            // (Port $21 is the ADC interrupt mask, not ROM paging.)
             0x24 => self.rom_paged_in = !self.rom_paged_in,
             // Drive/side select latch: bits 0-3 pick a drive, bit 4 the side.
             // (MAME `einstein_state::drsel_w`.)
@@ -617,8 +735,8 @@ impl Einstein {
                 }
                 self.fdc.set_side(value & 0x10);
             }
-            0x28 => self.ctc_reg = value,
-            // ADC0844 channel/mode select ($38 write).
+            port @ 0x28..=0x2F => self.ctc.write(port & 0x03, value),
+            // ADC0844 channel/mode select, which starts a conversion.
             0x38 => self.adc.write(value),
             _ => {}
         }
@@ -784,6 +902,12 @@ impl Einstein {
         &mut self.cpu
     }
 
+    /// The Z80 CTC at ports `$28-$2F`.
+    #[must_use]
+    pub fn ctc(&self) -> &Ctc {
+        self.ctc.chip()
+    }
+
     /// VDP reference.
     #[must_use]
     pub fn vdp(&self) -> &Tms9918 {
@@ -862,7 +986,7 @@ impl Z80Machine for Einstein {
     // The VDP is not re-denominated to half-cycles as the Sega machines' is,
     // because on the Einstein it does not drive `/IRQ` at all.
     fn feed_interrupt_pins(&mut self) {
-        self.cpu.irq = self.kbd_int_pending;
+        self.cpu.irq = self.interrupting_device().is_some();
     }
 
     fn tick_cpu_and_bus(&mut self) {
@@ -873,6 +997,8 @@ impl Z80Machine for Einstein {
 
     fn tick_chips(&mut self) {
         self.fdc.tick();
+        self.ctc.pass(1);
+        self.adc.run(1);
 
         let mut frame_complete = false;
         self.vdp_accum += VDP_CLOCK_HZ;
@@ -898,6 +1024,7 @@ impl emu198x_zilog_z80::Z80Stepper for Einstein {
 
     fn step_tick(&mut self) {
         self.tick_tstate();
+        self.ctc.settle();
     }
 }
 
@@ -1034,7 +1161,8 @@ mod tests {
     /// against the same machine stepped one T-state at a time.
     #[test]
     fn running_ahead_matches_stepping_every_chip() {
-        let (mut frames, mut interrupts, mut heard, mut commands) = (0, 0, 0, 0);
+        let (mut frames, mut heard, mut commands) = (0, 0, 0);
+        let mut handled = [0_u32; 4];
         for seed in 1..=12_u64 {
             let mut state = 0x5EED_3713 * seed;
             let mut rng = move |n: u64| {
@@ -1059,17 +1187,23 @@ mod tests {
                 let limit = [1 + rng(8), 1 + rng(300), 1 + rng(9_000)][rng(3) as usize];
                 let target = ahead.cpu_tstates + limit;
                 // The keyboard's request, which `run_frame` raises.
-                if rng(4) == 0 && stepped.kbd_int_enabled {
+                if rng(4) == 0 {
                     (ahead.kbd_int_pending, stepped.kbd_int_pending) = (true, true);
-                    interrupts += 1;
+                }
+                if rng(8) == 0 {
+                    let held = rng(4) == 0;
+                    ahead.set_fire_button(1, held);
+                    stepped.set_fire_button(1, held);
                 }
                 (ahead.vdp_frame_wrapped, stepped.vdp_frame_wrapped) = (false, false);
                 while ahead.cpu_tstates < target && !ahead.vdp_frame_wrapped {
                     ahead.run_ahead(target - ahead.cpu_tstates);
                 }
+                ahead.ctc.settle();
                 while stepped.cpu_tstates < target && !stepped.vdp_frame_wrapped {
                     stepped.tick_tstate();
                 }
+                stepped.ctc.settle();
                 assert_eq!(
                     (ahead.cpu_tstates, ahead.vdp_frame_wrapped, ahead.cadence_hc),
                     (
@@ -1088,6 +1222,12 @@ mod tests {
                     ahead.framebuffer() == stepped.framebuffer(),
                     "seed {seed}, turn {turn}: picture"
                 );
+                // Each handler counts itself in RAM.
+                for (total, count) in handled.iter_mut().zip(HANDLER_COUNTS) {
+                    *total += u32::from(stepped.ram[usize::from(count)]);
+                    stepped.ram[usize::from(count)] = 0;
+                    ahead.ram[usize::from(count)] = 0;
+                }
                 commands += u32::from(stepped.fdc.quiet_cycles() != u32::MAX);
                 if stepped.vdp_frame_wrapped || rng(20) == 0 {
                     frames += u32::from(stepped.vdp_frame_wrapped);
@@ -1100,13 +1240,20 @@ mod tests {
             assert!(pc < 0x2000, "seed {seed} left its program: {pc:04X}");
         }
         assert!(
-            frames > 60 && interrupts > 200 && heard > 10_000 && commands > 40,
-            "too little: {frames} frames, {interrupts} interrupts, {heard} samples, {commands} commands"
+            frames > 60
+                && handled.iter().all(|&count| count > 100)
+                && heard > 10_000
+                && commands > 40,
+            "too little: {frames} frames, {handled:?} interrupts, {heard} samples, {commands} commands"
         );
     }
 
-    /// Random use of the VDP, PSG, disk controller and paging port, with
-    /// delays and HALTs, under interrupts whose handler reads port $20.
+    /// Where [`random_rom`]'s handlers for the keyboard, CTC, ADC and fire
+    /// button count themselves.
+    const HANDLER_COUNTS: [u16; 4] = [0xEF00, 0xEF01, 0xEF02, 0xEF03];
+
+    /// Random use of the VDP, PSG, CTC, ADC, disk controller and paging port,
+    /// with delays and HALTs, under interrupts from every device.
     fn random_rom(rng: &mut impl FnMut(u64) -> u64) -> Vec<u8> {
         fn out(code: &mut Vec<u8>, port: u8, value: u8) {
             code.extend([0x3E, value, 0xD3, port]); // LD A,value : OUT (port),A
@@ -1118,12 +1265,14 @@ mod tests {
         for value in [0xE0, 0x81] {
             out(&mut code, 0x09, value); // Display and VDP interrupt on
         }
-        out(&mut code, 0x20, 0); // Keyboard interrupt on
+        for port in [0x20, 0x21, 0x25, 0x28] {
+            out(&mut code, port, 0); // Interrupts on, and the CTC's vector
+        }
         out(&mut code, 0x23, 1); // Drive 0
         code.push(0xFB); // EI
         let start = 0x40 + code.len() as u16;
         while code.len() < 0x1A00 {
-            match rng(16) {
+            match rng(20) {
                 0 | 1 => out(&mut code, 0x08, rng(256) as u8), // VRAM
                 2 | 3 => {
                     // A VDP register or address
@@ -1142,7 +1291,9 @@ mod tests {
                     out(&mut code, 0x03, rng(256) as u8);
                 }
                 6 | 7 => {
-                    let port = [0x02, 0x08, 0x09, 0x18, 0x1B, 0x20, 0x28][rng(7) as usize];
+                    let port = [
+                        0x02, 0x08, 0x09, 0x18, 0x1B, 0x20, 0x28, 0x29, 0x2A, 0x2B, 0x38,
+                    ][rng(11) as usize];
                     code.extend([0xDB, port, 0x32, rng(256) as u8, 0xE0]);
                 }
                 8 | 12 => {
@@ -1152,9 +1303,29 @@ mod tests {
                     let command = [0x00, 0x10, 0x50, 0x80, 0x88, 0xA0, 0xC0, 0xD0];
                     out(&mut code, 0x18, command[rng(8) as usize] | rng(4) as u8);
                 }
-                9 => out(&mut code, 0x24, 0),                    // Page
-                10 => out(&mut code, 0x20, (rng(4) == 0) as u8), // Mask
-                11 => code.push(0xFB),                           // EI
+                9 => out(&mut code, 0x24, 0), // Page
+                10 => {
+                    let port = [0x20, 0x21, 0x25][rng(3) as usize];
+                    out(&mut code, port, (rng(4) == 0) as u8); // Mask
+                }
+                13 => out(&mut code, 0x38, rng(16) as u8), // Convert
+                14 | 15 => {
+                    // A CTC channel: control word, then its constant
+                    let channel = 0x28 + rng(4) as u8;
+                    let mut control = 0x05 | rng(256) as u8;
+                    if control & 0x40 != 0 && channel != 0x2B && rng(8) != 0 {
+                        control &= 0x7F; // It would seldom leave the Z80 alone.
+                    }
+                    out(&mut code, channel, control);
+                    out(&mut code, channel, 60 + rng(190) as u8);
+                }
+                16 => {
+                    // Channels 2 and 3 as the MOS sets them, but quicker
+                    for (port, value) in [(0x2A, 0x1F), (0x2A, 60), (0x2B, 0xDF), (0x2B, 3)] {
+                        out(&mut code, port, value);
+                    }
+                }
+                11 => code.push(0xFB), // EI
                 // LD B,n : DJNZ
                 _ => code.extend([0x06, 1 + rng(255) as u8, 0x10, 0xFE]),
             }
@@ -1162,9 +1333,26 @@ mod tests {
         let [lo, hi] = start.to_le_bytes();
         code.extend([0xC3, lo, hi]);
         rom[0x40..0x40 + code.len()].copy_from_slice(&code);
-        // PUSH AF : IN A,($20) : POP AF : EI : RETI
-        rom[0x1D00..0x1D07].copy_from_slice(&[0xF5, 0xDB, 0x20, 0xF1, 0xFB, 0xED, 0x4D]);
-        rom[0x1EF7..0x1EF9].copy_from_slice(&[0x00, 0x1D]);
+        // PUSH AF : LD A,(count) : INC A : LD (count),A : LD A,1 : the device's
+        // own port : POP AF : EI : RETI
+        for (index, (count, port)) in HANDLER_COUNTS
+            .into_iter()
+            .zip([[0xDB, 0x20], [0, 0], [0xDB, 0x38], [0xD3, 0x25]])
+            .enumerate()
+        {
+            let [lo, hi] = count.to_le_bytes();
+            let handler = 0x1D00 + 0x20 * index;
+            rom[handler..handler + 16].copy_from_slice(&[
+                0xF5, 0x3A, lo, hi, 0x3C, 0x32, lo, hi, 0x3E, 1, port[0], port[1], 0xF1, 0xFB,
+                0xED, 0x4D,
+            ]);
+        }
+        for (vector, handler) in [0x20, 0x20, 0x20, 0x20, 0x00, 0x40, 0x60]
+            .into_iter()
+            .enumerate()
+        {
+            rom[0x1E00 + 2 * vector..0x1E02 + 2 * vector].copy_from_slice(&[handler, 0x1D]);
+        }
         rom
     }
 
@@ -1354,12 +1542,16 @@ mod tests {
 
         // Single-ended channel 1 ($04) reads joy1 X back directly.
         sys.io_write(0x38, 0x04);
+        assert_eq!(sys.io_read(0x38), 0, "still converting");
+        sys.adc.run(40 * 4);
         assert_eq!(sys.io_read(0x38), 0xC0, "channel 1 = joy1 X");
         // Channel 2 ($05) reads joy1 Y.
         sys.io_write(0x38, 0x05);
+        sys.adc.run(40 * 4);
         assert_eq!(sys.io_read(0x38), 0x30, "channel 2 = joy1 Y");
         // Idle joy2 X (channel 3) reads centre.
         sys.io_write(0x38, 0x06);
+        sys.adc.run(40 * 4);
         assert_eq!(sys.io_read(0x38), 0x80, "channel 3 idle = centre");
     }
 
@@ -1404,6 +1596,26 @@ mod tests {
             sys.io_read(0x18) & 0x01,
             0,
             "BUSY clears after the transfer"
+        );
+    }
+
+    /// Between frames the CTC may be owed clocks, which a save has to include.
+    #[test]
+    fn a_save_between_frames_keeps_the_ctc_in_time() {
+        let mut machine = Einstein::new(vec![0x00; 0x2000]);
+        for (port, value) in [(0x2A, 0x25), (0x2A, 200), (0x2B, 0xD5), (0x2B, 250)] {
+            machine.io_write(port, value);
+        }
+        machine.run_frame();
+        let save = postcard::to_allocvec(&machine).expect("saves");
+        let mut loaded: Einstein = postcard::from_bytes(&save).expect("loads");
+        for _ in 0..3 {
+            machine.run_frame();
+            loaded.run_frame();
+        }
+        assert_eq!(
+            postcard::to_allocvec(&loaded).expect("saves"),
+            postcard::to_allocvec(&machine).expect("saves")
         );
     }
 

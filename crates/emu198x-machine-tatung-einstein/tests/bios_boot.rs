@@ -5,6 +5,7 @@ use std::fs;
 use std::path::PathBuf;
 
 use emu198x_machine_tatung_einstein::Einstein;
+use emu198x_zilog_z80::Z80Stepper;
 
 fn bios_path() -> Option<PathBuf> {
     if let Ok(p) = env::var("EMU198X_EINSTEIN_BIOS") {
@@ -59,4 +60,34 @@ fn bios_boots_to_mos_prompt() {
         text >= 500,
         "expected the MOS banner / prompt text; got {text} foreground pixels"
     );
+}
+
+/// The MOS keeps its clock with CTC channel 3, through the first page of its
+/// vector table. Channel 2 divides 4 MHz by 256 and 125, and channel 3 by 125
+/// again, which is once a second.
+#[test]
+#[ignore = "FIXTURE: needs Tatung Einstein X-TAL MOS ROM (8 KB) — run with --ignored"]
+fn the_mos_clock_interrupts_once_a_second() {
+    let path = bios_path().expect("Einstein BIOS not found — set EMU198X_EINSTEIN_BIOS");
+    let mut sys = Einstein::new(fs::read(&path).expect("read BIOS"));
+    for _ in 0..100 {
+        sys.run_frame();
+    }
+    let handler = u16::from_le_bytes([sys.peek(0xFB06), sys.peek(0xFB07)]);
+    let mut ticks = Vec::new();
+    while ticks.len() < 4 {
+        sys.step_tick();
+        assert!(sys.frame_count() < 600, "the clock has stopped");
+        if sys.cpu().regs.pc == handler
+            && ticks
+                .last()
+                .is_none_or(|&last| sys.cpu_tstates() > last + 1000)
+        {
+            ticks.push(sys.cpu_tstates());
+        }
+    }
+    for pair in ticks.windows(2) {
+        // Give or take the instruction the MOS was in.
+        assert!((pair[1] - pair[0]).abs_diff(4_000_000) < 100, "{ticks:?}");
+    }
 }
