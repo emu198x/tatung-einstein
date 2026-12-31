@@ -1,5 +1,6 @@
 //! Malformed DSK input must fail before replacing a mounted disk.
 use emu198x_machine_tatung_einstein::Einstein;
+use emu198x_western_digital_wd1770::RecordedSector;
 
 fn disk(extended: bool) -> Vec<u8> {
     let mut d = vec![0; 0x600];
@@ -43,8 +44,9 @@ fn standard_and_extended_disks_keep_sector_id_order() {
 #[test]
 fn malformed_counts_sizes_and_missing_payload_are_rejected() {
     let mut cases = Vec::new();
-    for (offset, value) in [(0x115, 255), (0x114, 64)] {
-        let mut d = disk(true);
+    // Only a standard image takes its sizes from the track header.
+    for (extended, offset, value) in [(true, 0x115, 255), (false, 0x114, 64)] {
+        let mut d = disk(extended);
         d[offset] = value;
         cases.push(d);
     }
@@ -78,11 +80,10 @@ fn rejected_disk_does_not_replace_live_media() {
             (0x115, 0),
             (0x115, 30),
             (0x115, 255),
-            (0x11a, 0),
-            (0x11a, 3),
             (0x11b, 3),
         ] {
-            if !extended && offset == 0x34 {
+            // Each layout has its own way to give a track's length and sizes.
+            if (extended && offset == 0x114) || (!extended && offset == 0x34) {
                 continue;
             }
             let mut d = disk(extended);
@@ -114,7 +115,7 @@ fn rejected_disk_does_not_replace_live_media() {
 #[test]
 fn every_sector_size_code_is_bounded_by_the_supplied_payload() {
     for size_code in 0..=u8::MAX {
-        let mut d = disk(true);
+        let mut d = disk(false);
         d[0x114] = size_code;
         if size_code != 2 {
             assert!(
@@ -125,23 +126,159 @@ fn every_sector_size_code_is_bounded_by_the_supplied_payload() {
     }
 }
 
-#[test]
-fn sector_status_and_nonphysical_address_marks_are_not_discarded() {
+/// The sectors on track 0, side 0, or `None` if the disk is a plain grid.
+fn recorded(image: &[u8]) -> Option<Vec<RecordedSector>> {
     let mut machine = Einstein::new(vec![0; 8192]);
-    machine.insert_cpc_dsk(0, &disk(true)).expect("valid disk");
-    let before = machine.disk(0).expect("mounted").data().to_vec();
+    machine.insert_cpc_dsk(0, image).expect("mounts");
+    let disk = machine.disk(0).expect("mounted");
+    disk.recorded_track(0, 0).map(<[_]>::to_vec)
+}
+
+fn sector(id: [u8; 4], fill: u8) -> RecordedSector {
+    RecordedSector::new(id, vec![fill; 512]).expect("512 bytes")
+}
+
+#[test]
+fn a_track_that_is_not_a_plain_grid_keeps_its_own_sectors() {
+    // The second sector of the test disk is always the same.
+    let second = sector([0, 0, 0, 2], 0x40);
+    let changes = [
+        // Another track, side or ID, and an ID that is already on the track
+        (0x118, 9, sector([9, 0, 1, 2], 0x41)),
+        (0x119, 1, sector([0, 1, 1, 2], 0x41)),
+        (0x11A, 200, sector([0, 0, 200, 2], 0x41)),
+        (0x11A, 0, sector([0, 0, 0, 2], 0x41)),
+        // Statuses: a bad ID, and a deleted-data mark
+        (
+            0x11C,
+            0x20,
+            sector([0, 0, 1, 2], 0x41).with_id_crc_error(true),
+        ),
+        (
+            0x11D,
+            0x40,
+            sector([0, 0, 1, 2], 0x41).with_deleted_mark(true),
+        ),
+    ];
     for extended in [false, true] {
-        for (offset, value) in [(0x118, 1), (0x119, 1), (0x11c, 0x20), (0x11d, 0x40)] {
+        assert_eq!(recorded(&disk(extended)), None, "a plain grid");
+        for (offset, value, first) in &changes {
             let mut image = disk(extended);
-            image[offset] = value;
-            assert!(
-                machine.insert_cpc_dsk(0, &image).is_err(),
-                "discarded metadata at {offset:x}"
-            );
-            assert_eq!(
-                machine.disk(0).expect("original remains mounted").data(),
-                before
-            );
+            image[*offset] = *value;
+            let expected = vec![first.clone(), second.clone()];
+            assert_eq!(recorded(&image), Some(expected), "{offset:x}={value}");
+        }
+        // Both statuses say so when it is the data that is bad.
+        let mut image = disk(extended);
+        image[0x11C..0x11E].fill(0x20);
+        let first = sector([0, 0, 1, 2], 0x41).with_data_crc_error(true);
+        assert_eq!(recorded(&image), Some(vec![first, second.clone()]));
+    }
+}
+
+/// Statuses that say a mark was missing don't say what the drive would read.
+#[test]
+fn a_status_the_controller_cannot_reproduce_is_refused() {
+    let mut machine = Einstein::new(vec![0; 8192]);
+    for (offset, status) in [(0x11C, 0x01), (0x11C, 0x04), (0x11D, 0x01), (0x11D, 0x10)] {
+        let mut image = disk(true);
+        image[offset] = status;
+        assert!(
+            machine.insert_cpc_dsk(0, &image).is_err(),
+            "{offset:x}={status:x}"
+        );
+    }
+}
+
+/// *4 Game Disc Arcade* has tracks with other IDs, and some with no sectors.
+#[test]
+fn tracks_can_differ_from_each_other() {
+    let mut image = disk(true);
+    let track = image[256..].to_vec();
+    image.extend_from_slice(&track);
+    image[0x30] = 2;
+    image[0x35] = 5;
+    let second = 256 + 1280;
+    image[second + 0x10] = 1;
+    for (record, id) in [(0, 11), (1, 10)] {
+        image[second + 0x18 + 8 * record] = 1;
+        image[second + 0x1A + 8 * record] = id;
+    }
+    let mut machine = Einstein::new(vec![0; 8192]);
+    let ids = |machine: &Einstein, track| -> Vec<u8> {
+        let disk = machine.disk(0).expect("mounted");
+        let sectors = disk.recorded_track(track, 0).expect("track");
+        sectors.iter().map(|sector| sector.id()[2]).collect()
+    };
+    machine.insert_cpc_dsk(0, &image).expect("mounts");
+    assert_eq!(
+        (ids(&machine, 0), ids(&machine, 1)),
+        (vec![1, 0], vec![11, 10])
+    );
+
+    image[second + 0x15] = 0;
+    machine.insert_cpc_dsk(0, &image).expect("mounts");
+    assert_eq!((ids(&machine, 0), ids(&machine, 1)), (vec![1, 0], vec![]));
+}
+
+/// Keeping either copy would lose the other's data.
+#[test]
+fn a_track_that_is_there_twice_is_refused() {
+    let mut image = disk(true);
+    let track = image[256..].to_vec();
+    image.extend_from_slice(&track);
+    image[0x30] = 2;
+    image[0x35] = 5;
+    let mut machine = Einstein::new(vec![0; 8192]);
+    assert!(machine.insert_cpc_dsk(0, &image).is_err());
+    image[256 + 1280 + 0x10] = 1;
+    assert!(machine.insert_cpc_dsk(0, &image).is_ok());
+}
+
+/// The built-in drive has one head, and the side line in port $23 does nothing
+/// to it.
+#[test]
+fn a_one_sided_disk_reads_the_same_with_either_side_selected() {
+    let mut odd_id = disk(true);
+    odd_id[0x11A] = 200;
+    for (image, number, first_byte) in [(disk(true), 1, 0x41), (odd_id, 200, 0x41)] {
+        for side in [0x00, 0x10] {
+            let mut rom = vec![0; 0x2000];
+            // Select, set the sector register, send Read Sector, then wait for
+            // the first byte: DRQ is status bit 1.
+            let program = [
+                0x3E,
+                0x01 | side,
+                0xD3,
+                0x23,
+                0x3E,
+                number,
+                0xD3,
+                0x1A,
+                0x3E,
+                0x88,
+                0xD3,
+                0x18,
+                0xDB,
+                0x18,
+                0xE6,
+                0x02,
+                0x28,
+                0xFA,
+                0xDB,
+                0x1B,
+                0x32,
+                0x00,
+                0x90,
+                0x76,
+            ];
+            rom[..program.len()].copy_from_slice(&program);
+            let mut machine = Einstein::new(rom);
+            machine.insert_cpc_dsk(0, &image).expect("mounts");
+            for _ in 0..5 {
+                machine.run_frame();
+            }
+            assert_eq!(machine.peek(0x9000), first_byte, "{number}, side {side:x}");
         }
     }
 }

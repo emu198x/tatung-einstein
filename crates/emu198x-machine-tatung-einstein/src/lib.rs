@@ -143,10 +143,11 @@
 
 use emu198x_gi_ay_3_8910::{Ay3_8910, AyWriteRecord, AyWriteWatch};
 use emu198x_ti_tms9918::{Tms9918, VdpRegion};
-use emu198x_western_digital_wd1770::{Disk, HeadTiming, Wd1770};
+use emu198x_western_digital_wd1770::{Disk, HeadTiming, RecordedSector, Wd1770};
 use emu198x_z80_cadence::Z80Machine;
 use emu198x_zilog_z80::{BusOp, Z80};
 use emu198x_zilog_z80_ctc::Ctc;
+use format198x_amstrad_cpc_dsk::{ContainerTrack, DiskSector};
 use serde::{Deserialize, Serialize};
 
 mod before_ctc;
@@ -365,14 +366,20 @@ pub struct Einstein {
 
 /// Give the floppy controller a WD1770's motor and head times. The MOS needs
 /// them: after a seek it accepts only a status showing the motor up to speed.
-/// Saved states leave them out.
-fn set_fdc_timing(fdc: &mut Wd1770) {
+///
+/// The built-in 3" drives have one head, and the side-select line is optional
+/// [HW §1.2.1, §3.2.6]. *Elite* loads only from a drive that ignores it. A disk
+/// image with two sides gets a drive with two heads.
+///
+/// Saved states leave all this out.
+fn fit_drives(fdc: &mut Wd1770) {
     fdc.set_head_timing(HeadTiming::wd1770((CPU_CLOCK_HZ / 1000) as u32));
+    fdc.set_one_headed_drives(true);
 }
 
 fn new_fdc() -> Wd1770 {
     let mut fdc = Wd1770::default();
-    set_fdc_timing(&mut fdc);
+    fit_drives(&mut fdc);
     fdc
 }
 
@@ -413,7 +420,7 @@ impl Einstein {
     /// motor and head times, and how far round the disk has turned. Call after
     /// deserialising.
     pub fn finish_restore(&mut self) {
-        set_fdc_timing(&mut self.fdc);
+        fit_drives(&mut self.fdc);
         self.fdc.set_disk_position(self.cpu_tstates);
     }
 
@@ -795,10 +802,9 @@ impl Einstein {
     /// container the Einstein TOSEC / MAME `einstein_flop` disks ship in) into
     /// a drive (0-3). Returns an error if the bytes are not a recognised DSK.
     ///
-    /// The DSK stores sectors in physical (skewed) order with explicit IDs; we
-    /// flatten by **sector ID** into the drive's geometry, so the relaxed
-    /// (non-bit-timing) controller serves each ID correctly. Einstein disks use
-    /// sector IDs 0-9, 512-byte sectors, 40 tracks, single sided.
+    /// Einstein disks are mostly 40 tracks of ten 512-byte sectors, with IDs 0
+    /// to 9. Copy-protected and copied ones can have any IDs, sizes and marks,
+    /// which the disk keeps.
     pub fn insert_cpc_dsk(&mut self, drive: usize, dsk: &[u8]) -> Result<(), String> {
         let disk = parse_cpc_dsk(dsk)?;
         self.fdc.insert_disk(drive, disk);
@@ -1028,99 +1034,111 @@ impl emu198x_zilog_z80::Z80Stepper for Einstein {
     }
 }
 
-/// Parse a CPCEMU standard or extended `.DSK` image into a flat,
-/// ID-addressable [`Disk`].
+/// Read a CPCEMU standard or extended `.DSK` image, the standard 3" disk
+/// container that the Einstein shares with the Amstrad CPC, PCW and Spectrum +3.
 ///
-/// Layout: a 256-byte disk-information block, then for each track a 256-byte
-/// track-information block followed by its sector data in physical order. Each
-/// sector carries its own ID (`R`) in the track block's sector list; we place
-/// the data by ID so the controller — which the host addresses by ID — serves
-/// the right bytes regardless of the on-disk skew. Geometry is taken to be
-/// uniform across tracks (true for the Einstein `einstein_flop` set: 40 tracks,
-/// 1 side, 10 sectors of 512 bytes, IDs 0-9).
+/// Most Einstein disks are a plain grid: 40 tracks of ten 512-byte sectors with
+/// IDs 0 to 9. Those become a flat [`Disk`], with each sector placed by its ID.
+/// Any other keeps each track's own sectors, with the IDs, marks and CRC errors
+/// recorded on them.
 ///
-/// Reference: the CPCEMU DSK / "EXTENDED CPC DSK" format (the standard 3" disk
-/// container, shared with Amstrad CPC / PCW / Spectrum +3).
+/// Fails if the image is damaged, or holds something the controller can't: see
+/// [`recorded_sector`].
 fn parse_cpc_dsk(dsk: &[u8]) -> Result<Disk, String> {
     let image = format198x_amstrad_cpc_dsk::parse_container(dsk)?;
-    let tracks = usize::from(image.tracks_per_side);
     let sides = usize::from(image.sides);
-    let entries = tracks * sides;
-    let mut geometry = None;
-    let mut occupied = vec![false; entries];
-    for slot in &image.tracks {
-        let Some(header) = slot.header else {
-            continue;
-        };
-        let track = usize::from(header.track);
-        let side = usize::from(header.side);
-        if track >= tracks || side >= sides || occupied[track * sides + side] {
-            return Err("DSK has an out-of-range or duplicate track".into());
-        }
-        occupied[track * sides + side] = true;
-        let nsec = slot.sectors.len();
-        if nsec == 0 {
-            return Err("DSK track has no sectors".into());
-        }
-        let sector_size = 128usize
-            .checked_shl(u32::from(header.size_code))
-            .filter(|&size| size != 0)
-            .ok_or("DSK sector-size code is too large")?;
-        let mut ids = [false; 256];
-        let mut first_id = u8::MAX;
-        for sector in &slot.sectors {
-            if ids[usize::from(sector.id)] || sector.n != header.size_code {
-                return Err("DSK duplicate IDs or mixed sector sizes are unsupported".into());
-            }
-            if sector.data.len() != sector_size {
-                return Err("DSK variable stored sector lengths are unsupported".into());
-            }
-            if sector.c != header.track || sector.h != header.side {
-                return Err("DSK mismatched sector address marks are unsupported".into());
-            }
-            if sector.st1 != 0 || sector.st2 != 0 {
-                return Err("DSK recorded sector status is unsupported".into());
-            }
-            ids[usize::from(sector.id)] = true;
-            first_id = first_id.min(sector.id);
-        }
-        if usize::from(first_id) + nsec > ids.len()
-            || !ids[usize::from(first_id)..usize::from(first_id) + nsec]
-                .iter()
-                .all(|&present| present)
-        {
-            return Err("DSK nonconsecutive sector IDs are unsupported".into());
-        }
-        let current = (nsec, sector_size, first_id);
-        if geometry.is_some_and(|expected| expected != current) {
-            return Err("DSK nonuniform track geometry is unsupported".into());
-        }
-        geometry = Some(current);
-    }
-    let (sectors_per_track, sector_size, first_id) =
-        geometry.ok_or("DSK has no formatted tracks")?;
-    let capacity = entries
-        .checked_mul(sectors_per_track)
-        .and_then(|n| n.checked_mul(sector_size))
-        .ok_or("DSK geometry is too large")?;
-    let mut flat = vec![0; capacity];
+    let mut tracks: Vec<Option<ContainerTrack>> = Vec::new();
+    tracks.resize_with(usize::from(image.tracks_per_side) * sides, || None);
     for slot in image.tracks {
         let Some(header) = slot.header else {
             continue;
         };
-        for sector in slot.sectors {
-            let index = usize::from(sector.id - first_id);
-            let dst = ((usize::from(header.track) * sides + usize::from(header.side))
-                * sectors_per_track
-                + index)
-                * sector_size;
-            flat[dst..dst + sector_size].copy_from_slice(&sector.data);
+        let place = usize::from(header.track) * sides + usize::from(header.side);
+        match tracks.get_mut(place) {
+            Some(track @ None) if usize::from(header.side) < sides => *track = Some(slot),
+            _ => return Err("DSK has an out-of-range or duplicate track".into()),
         }
     }
-    Ok(
-        Disk::new(flat, tracks, sides, sectors_per_track, sector_size)
-            .with_first_sector_id(first_id),
-    )
+    if tracks.iter().flatten().all(|slot| slot.sectors.is_empty()) {
+        return Err("DSK has no formatted tracks".into());
+    }
+    if let Some(disk) = grid_disk(&tracks, sides) {
+        return Ok(disk);
+    }
+    let tracks: Result<Vec<Vec<RecordedSector>>, String> = tracks
+        .into_iter()
+        .map(|slot| {
+            let sectors = slot.map(|slot| slot.sectors).unwrap_or_default();
+            sectors.into_iter().map(recorded_sector).collect()
+        })
+        .collect();
+    Ok(Disk::from_recorded_tracks(tracks?, sides))
+}
+
+/// The tracks as one flat disk, or `None` if they are not a plain grid of
+/// sectors. A track that the image leaves out reads as zeros.
+fn grid_disk(tracks: &[Option<ContainerTrack>], sides: usize) -> Option<Disk> {
+    let first = tracks.iter().flatten().next()?;
+    let count = first.sectors.len();
+    let size_code = first.sectors.first()?.n;
+    let size = 128_usize.checked_shl(size_code.into())?;
+    let first_id = first.sectors.iter().map(|sector| sector.id).min()?;
+    let mut flat = vec![0; (tracks.len() * count).checked_mul(size)?];
+    for (place, slot) in tracks.iter().enumerate() {
+        let Some(slot) = slot else {
+            continue;
+        };
+        let mut seen = vec![false; count];
+        if slot.sectors.len() != count {
+            return None;
+        }
+        for sector in &slot.sectors {
+            let index = usize::from(sector.id.checked_sub(first_id)?);
+            let plain = usize::from(sector.c) == place / sides
+                && usize::from(sector.h) == place % sides
+                && sector.n == size_code
+                && sector.data.len() == size
+                && sector.st1 == 0
+                && sector.st2 == 0;
+            if !plain || std::mem::replace(seen.get_mut(index)?, true) {
+                return None;
+            }
+            let start = (place * count + index) * size;
+            flat[start..start + size].copy_from_slice(&sector.data);
+        }
+    }
+    let track_count = tracks.len() / sides;
+    Some(Disk::new(flat, track_count, sides, count, size).with_first_sector_id(first_id))
+}
+
+/// A sector as the controller will find it.
+///
+/// The image gives the status a uPD765 had after reading the sector. Data Error
+/// (`ST1` bit 5) means a bad CRC, in the data field if `ST2` bit 5 is set too
+/// and in the ID field if not. Control Mark (`ST2` bit 6) means a deleted-data
+/// mark.
+///
+/// Fails if there is any other status, such as a missing address mark, or if the
+/// data is not as long as the ID says. Some images do that to hold several
+/// readings of a sector that never reads the same twice.
+fn recorded_sector(sector: DiskSector) -> Result<RecordedSector, String> {
+    const DATA_ERROR: u8 = 0x20;
+    const CONTROL_MARK: u8 = 0x40;
+    if sector.st1 & !DATA_ERROR != 0 || sector.st2 & !(DATA_ERROR | CONTROL_MARK) != 0 {
+        return Err("DSK recorded sector status is unsupported".into());
+    }
+    if sector.n > 3 {
+        return Err("DSK sector-size code is too large".into());
+    }
+    let in_data = sector.st2 & DATA_ERROR != 0;
+    let in_id = sector.st1 & DATA_ERROR != 0 && !in_data;
+    let id = [sector.c, sector.h, sector.id, sector.n];
+    let recorded = RecordedSector::new(id, sector.data)
+        .ok_or("DSK variable stored sector lengths are unsupported")?;
+    Ok(recorded
+        .with_deleted_mark(sector.st2 & CONTROL_MARK != 0)
+        .with_id_crc_error(in_id)
+        .with_data_crc_error(in_data))
 }
 
 /// One captured I/O port access, for the debug trace.

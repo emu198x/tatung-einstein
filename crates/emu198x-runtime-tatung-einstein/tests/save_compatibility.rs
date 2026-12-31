@@ -49,8 +49,14 @@ fn a_version_7_save_carries_on_with_the_ctc_reset() {
 
     // Saving it again gives a current save, which carries on the same way.
     let current = runtime.snapshot().expect("saves");
-    assert_eq!(current[0], 8);
+    assert_eq!(current[0], 9);
     let mut again = EinsteinRuntime::blank(Model::Einstein);
-    again.restore(&current).expect("version 8 loads");
+    again.restore(&current).expect("version 9 loads");
+    assert_eq!(again.snapshot().expect("saves"), current);
+
+    // Version 8 differs only in the disks it can hold, and this has none.
+    let mut version_8 = current.clone();
+    version_8[0] = 8;
+    again.restore(&version_8).expect("version 8 loads");
     assert_eq!(again.snapshot().expect("saves"), current);
 }
