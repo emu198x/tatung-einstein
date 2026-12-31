@@ -213,6 +213,7 @@ dependencies = [
  "emu198x-western-digital-wd1770",
  "emu198x-z80-cadence",
  "emu198x-zilog-z80",
+ "emu198x-zilog-z80-ctc",
  "format198x-amstrad-cpc-dsk",
  "postcard",
  "serde",
@@ -286,6 +287,15 @@ name = "emu198x-zilog-z80"
 version = "0.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "615b52d71ae7442472714415f6aba806357509beebff3cb35f9f290e3041b21f"
+dependencies = [
+ "serde",
+]
+
+[[package]]
+name = "emu198x-zilog-z80-ctc"
+version = "0.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c55805f78b46630e5fe2cf2872e78f8b39bdeab27604bf79d71ae6f47ff2cef9"
 dependencies = [
  "serde",
 ]

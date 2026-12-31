@@ -24,11 +24,15 @@ wires together:
 - **Sound:** an AY-3-8910 at 2 MHz.
 - **Memory:** 64 KB of RAM. The 8 KB X-TAL MOS ROM sits in a window that
   decodes the lower 32 KB, and an access to port `$24` toggles it in and out.
-- **Keyboard:** an 8 by 8 matrix hung off the AY's I/O ports. A 50 Hz
-  keyboard interrupt, vector `$F7`, drives the MOS scan.
+- **Keyboard:** an 8 by 8 matrix hung off the AY's I/O ports.
+- **Timers:** a Z80 CTC at ports `$28-$2F`. The MOS keeps its clock with it,
+  and games time their music with it.
+- **Interrupts:** a priority chain of the keyboard, the CTC, the ADC and the
+  fire buttons.
 - **Floppy:** a WD1770 at ports `$18-$1B` with drive select at `$23`, and a
   CPCEMU DSK reader.
-- **Analogue joysticks:** an ADC0844 at port `$38`.
+- **Analogue joysticks:** an ADC0844 at port `$38`, which takes 40
+  microseconds over each conversion.
 
 `emu198x-runtime-tatung-einstein` bridges the board to the Emu198x shell and
 saves and restores the live machine.
@@ -77,6 +81,9 @@ hardware.
 | Disk boot | The real MOS and a real CPCEMU `.dsk` from the TOSEC and MAME `einstein_flop` sets. Ctrl-BREAK starts the load. Ignored by default. Board. The runtime has a test for the same keyboard route; it also needs the real MOS and is ignored by default. |
 | DSK reading | Synthetic DSK images, including malformed ones, which must fail before replacing a mounted disk. The tests name no outside source. Board and runtime. |
 | Analogue joystick reads | The crate's own expectations. The source says the decode is adapted from MAME's `adc0844` device. Board. |
+| CTC wiring | The rates the service manual gives for the MOS's settings of channels 0 to 2. With the real MOS, an ignored test sees its clock interrupt once a second. Board. |
+| Interrupts | A guest program written for this project, checked against the order and masks in the service manual, and the vectors its circuit diagram gives. Board. |
+| Older saves | A save made by the 0.49.2 crates. Runtime. |
 | Snapshots and firmware catalogue | A run-snapshot-restore round trip on a blank machine, and the profile catalogue. These check the crate's own behaviour. Runtime. |
 
 The service manual is the source the machine's comments cite for the memory
@@ -88,28 +95,26 @@ Einstein.
 Every Emu198x chip shares one issue tracker, in the
 [emulator's repository](https://github.com/emu198x/emu198x/issues?q=is%3Aissue%20is%3Aopen%20label%3Achip%3Atatung-einstein),
 where this repository's issues carry the `chip:tatung-einstein` label. This
-list was last checked against it on 10 December 2026.
+list was last checked against it on 31 December 2026.
 
-- **No interrupt priority.** Only the keyboard raises an interrupt. The
-  service manual gives a priority chain: keyboard, CTC, ADC, PIO, then the
-  fire button. The crate does not arbitrate between them.
-  ([emu198x#2540](https://github.com/emu198x/emu198x/issues/2540))
-- **The keyboard vector is unverified.** The crate supplies `$F7`. It has not
-  been checked against the keyboard encoder wiring or a hardware trace.
-  ([emu198x#2540](https://github.com/emu198x/emu198x/issues/2540))
-- **The ADC converts instantly.** The real conversion takes 40 microseconds
-  and raises a completion interrupt. The crate does neither.
+- **The keyboard is sampled once a frame.** A held key asks for an interrupt
+  50 times a second. On the board it asks again as soon as software clears the
+  last request, and whether it does depends on which rows the AY is selecting.
   ([emu198x#2540](https://github.com/emu198x/emu198x/issues/2540))
 
 ## Uncertainties
 
 These are places where I don't know that the crates are right.
 
-- **Port `$24` reads.** The crate toggles the ROM on a read of `$24` as well
-  as a write. The service manual describes the latch as responding to an
-  output port being addressed, so a read may not toggle it. The source calls
-  the behaviour inherited and unverified.
+- **The interrupt vectors.** The keyboard, ADC and fire button supply `$08`,
+  `$0A` and `$0C`. I read those from the encoder on the service manual's
+  circuit diagram, and the layout of the MOS's vector table agrees. MAME uses
+  `$F7`, `$FB` and `$FD`. I have not found a program that settles it by taking
+  one of these interrupts, or a hardware trace.
   ([emu198x#2540](https://github.com/emu198x/emu198x/issues/2540))
+- **The rate of the MOS's clock.** The MOS 1.2 ROM sets the CTC to interrupt
+  once a second. The service manual's description says every two seconds. The
+  crate follows the ROM.
 - **Other control signals.** The drive-select `MON` signal and the PSG
   soft-reset signal's effect on the FDC reset are not qualified.
   ([emu198x#2540](https://github.com/emu198x/emu198x/issues/2540))
@@ -125,9 +130,6 @@ These are places where I don't know that the crates are right.
 
 ## Not modelled
 
-- **The Z80 CTC.** Port `$28` is a single read/write register. There are no
-  counters, prescalers or interrupts.
-  ([emu198x#271](https://github.com/emu198x/emu198x/issues/271))
 - **Cassette.** The cassette load port is not wired.
   ([emu198x#275](https://github.com/emu198x/emu198x/issues/275))
 - **Printer and serial.** No Intel 8251 USART is wired, so there is no printer
@@ -139,9 +141,9 @@ These are places where I don't know that the crates are right.
 - **Saving a modified disk.** Exporting a changed DSK to a new file is not
   done.
   ([emu198x#276](https://github.com/emu198x/emu198x/issues/276))
-- **Five more decoded blocks.** The source records these as not implemented:
-  the serial interface (`$10-$17`), the ADC-interrupt mask (`$21`), ALPH
-  (`$22`), the fire-button-interrupt mask (`$25`) and the PIO (`$30-$37`).
+- **Three more decoded blocks.** The source records these as not implemented:
+  the serial interface (`$10-$17`), ALPH (`$22`) and the PIO (`$30-$37`), with
+  the PIO's interrupts.
 - **Unusual DSK layouts.** The reader rejects duplicate sector IDs, mixed
   sector sizes, variable stored lengths, mismatched address marks, recorded
   sector status, non-consecutive IDs and non-uniform track geometry.
