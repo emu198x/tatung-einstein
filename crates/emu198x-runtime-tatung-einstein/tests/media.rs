@@ -96,3 +96,28 @@ fn runtime_rejects_bad_dsk_and_supports_eject() {
     runtime.eject_media("floppy-0").expect("eject should work");
     assert!(runtime.machine().expect("machine").disk(0).is_none());
 }
+
+/// A disk that is not a plain grid comes back from a save with every sector as
+/// it was recorded.
+#[test]
+fn a_save_keeps_a_disk_with_unusual_sectors() {
+    let mut runtime = loaded_runtime();
+    let mut dsk = synthetic_dsk(2, 3);
+    dsk[0x11A] = 200; // An ID out of sequence
+    dsk[0x11D] = 0x40; // A deleted-data mark
+    let mut media = MediaSet::new();
+    media.push(MediaImage::new("floppy-0", MediaKind::Disk, &dsk));
+    runtime.load_media(&media).expect("DSK should load");
+
+    let sectors = |runtime: &EinsteinRuntime| {
+        let machine = runtime.machine().expect("machine");
+        let disk = machine.disk(0).expect("disk");
+        [0, 1].map(|track| disk.recorded_track(track, 0).expect("track").to_vec())
+    };
+    let save = runtime.snapshot().expect("saves");
+    let mut loaded = loaded_runtime();
+    loaded.restore(&save).expect("loads");
+    assert_eq!(sectors(&loaded), sectors(&runtime));
+    assert_eq!(sectors(&loaded)[0][0].id(), [0, 0, 200, 2]);
+    assert!(sectors(&loaded)[0][0].is_deleted());
+}

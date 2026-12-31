@@ -30,7 +30,10 @@ wires together:
 - **Interrupts:** a priority chain of the keyboard, the CTC, the ADC and the
   fire buttons.
 - **Floppy:** a WD1770 at ports `$18-$1B` with drive select at `$23`, and a
-  CPCEMU DSK reader.
+  CPCEMU DSK reader. A disk whose tracks are not a plain grid keeps each
+  track's own sectors, with the IDs, deleted-data marks and CRC errors recorded
+  on them. A one-sided disk ignores the side line, as the built-in drive's one
+  head does.
 - **Analogue joysticks:** an ADC0844 at port `$38`, which takes 40
   microseconds over each conversion.
 
@@ -144,9 +147,9 @@ These are places where I don't know that the crates are right.
 - **Three more decoded blocks.** The source records these as not implemented:
   the serial interface (`$10-$17`), ALPH (`$22`) and the PIO (`$30-$37`), with
   the PIO's interrupts.
-- **Unusual DSK layouts.** The reader rejects duplicate sector IDs, mixed
-  sector sizes, variable stored lengths, mismatched address marks, recorded
-  sector status, non-consecutive IDs and non-uniform track geometry.
+- **Some DSK layouts.** The reader refuses sectors over 1,024 bytes, sectors
+  whose stored length is not the one their ID gives, and sectors recorded with a
+  status other than a CRC error or a deleted-data mark.
 
 ## Reporting a difference from real hardware
 

@@ -12,6 +12,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::runtime::EinsteinRuntime;
 
+/// Bumped to 9 when a disk could hold each track's own sectors, which version
+/// 8's reader would take for an empty disk. Version 8 still loads.
+///
 /// Bumped to 8 when the machine gained a Z80 CTC, timed ADC conversions, and
 /// the ADC and fire-button interrupts. Version 7 still loads: see
 /// [`EinsteinBeforeCtc`].
@@ -26,7 +29,10 @@ use crate::runtime::EinsteinRuntime;
 /// Bumped to 5 when the fictional NTSC configuration and its serialised region
 /// field were removed. The TC-01 is a PAL-only machine; accepting a version-4
 /// payload would decode the following fields at the wrong offsets.
-const SNAPSHOT_VERSION: u16 = 8;
+const SNAPSHOT_VERSION: u16 = 9;
+
+/// The last version whose disks were all plain grids. Nothing else differs.
+const VERSION_BEFORE_RECORDED_TRACKS: u16 = 8;
 
 /// The last version whose machine had no CTC.
 const VERSION_BEFORE_CTC: u16 = 7;
@@ -68,7 +74,7 @@ pub(crate) fn decode(runtime: &mut EinsteinRuntime, bytes: &[u8]) -> Result<(), 
         }
     })?;
     let snapshot = match version {
-        SNAPSHOT_VERSION => decode_as::<Einstein>(bytes)?,
+        VERSION_BEFORE_RECORDED_TRACKS | SNAPSHOT_VERSION => decode_as::<Einstein>(bytes)?,
         VERSION_BEFORE_CTC => {
             let old = decode_as::<EinsteinBeforeCtc>(bytes)?;
             EinsteinRuntimeSnapshot {
@@ -82,7 +88,7 @@ pub(crate) fn decode(runtime: &mut EinsteinRuntime, bytes: &[u8]) -> Result<(), 
             return Err(MachineError::InvalidSnapshot {
                 reason: format!(
                     "unsupported snapshot version {version}; \
-                     expected {VERSION_BEFORE_CTC} or {SNAPSHOT_VERSION}"
+                     expected {VERSION_BEFORE_CTC} to {SNAPSHOT_VERSION}"
                 ),
             });
         }

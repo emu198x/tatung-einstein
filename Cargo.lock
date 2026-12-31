@@ -269,9 +269,9 @@ dependencies = [
 
 [[package]]
 name = "emu198x-western-digital-wd1770"
-version = "0.1.9"
+version = "0.1.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c5f1d5aa373ad5dab8b2c2810bc90883c7ffdae6f19566feeffac09469362d58"
+checksum = "4c5c3f33f4650f3b903e056f3c5877add1fc2aad1d9cfc8c4b0357d1a8eb25cf"
 dependencies = [
  "serde",
 ]
@@ -334,9 +334,9 @@ checksum = "3f9eec918d3f24069decb9af1554cad7c880e2da24a9afd88aca000531ab82c1"
 
 [[package]]
 name = "format198x-amstrad-cpc-dsk"
-version = "0.1.6"
+version = "0.1.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3d7b20be402d40eeeee429cb31adc19572ee66cd6ed0335f460704376917da73"
+checksum = "ebd40bf5beaa6e1359ca281e80731bc1e6de0c3d9fff491fc133980c371bf6de"
 
 [[package]]
 name = "futures-core"
