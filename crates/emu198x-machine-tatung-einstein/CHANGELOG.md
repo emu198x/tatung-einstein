@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.49.4](https://github.com/emu198x/tatung-einstein/compare/emu198x-machine-tatung-einstein-v0.49.3...emu198x-machine-tatung-einstein-v0.49.4) - 2026-12-31
+
+### Added
+
+- play Einstein disks whose sectors do not fit a grid
+
 ## [0.49.3](https://github.com/emu198x/tatung-einstein/compare/emu198x-machine-tatung-einstein-v0.49.2...emu198x-machine-tatung-einstein-v0.49.3) - 2026-12-31
 
 ### Added
