@@ -70,9 +70,9 @@
 //! | `$30-$37` | PIO |
 //! | `$38-$3F` | ADC |
 //!
-//! Every port below sits in its documented block. ⚠ **Three decoded blocks are
-//! not implemented**: PCI (`$10-$17`), ALPH (`$22`) and PIO (`$30-$37`). The
-//! ADC block (`$38-$3F`) is implemented as an ADC0844 at `$38` only.
+//! Every port below sits in its documented block. ⚠ **ALPH (`$22`) is not
+//! implemented.** The ADC block (`$38-$3F`) is implemented as an ADC0844 at
+//! `$38` only.
 //!
 //! ⚠ An earlier version of this comment claimed `$24` was the only port
 //! address printed anywhere in the manual, and marked the rest
@@ -89,15 +89,31 @@
 //! | `$03` | write | AY data write                                  |
 //! | `$08` | r/w   | VDP data                                       |
 //! | `$09` | r/w   | VDP control / status                           |
+//! | `$10` | r/w   | 8251A data, and at each even port to `$16`     |
+//! | `$11` | r/w   | 8251A status / control, at each odd one        |
 //! | `$18-$1B` | r/w | WD1770 floppy controller                     |
-//! | `$20` | read  | Modifier keys + clears the keyboard interrupt  |
+//! | `$20` | read  | Fire buttons, printer status, modifier keys; clears the keyboard interrupt |
 //! | `$20` | write | Keyboard interrupt mask (bit 0: 0 = enabled)   |
 //! | `$21` | write | ADC interrupt mask (bit 0: 0 = enabled)        |
 //! | `$23` | write | Floppy drive / side select                     |
 //! | `$24` | r/w   | ROM-bank toggle (read or write flips it)       |
 //! | `$25` | write | Fire-button interrupt mask (bit 0: 0 = enabled) |
 //! | `$28-$2F` | r/w | Z80 CTC channels 0-3, twice over             |
+//! | `$30` | r/w   | PIO port A data: the printer                   |
+//! | `$31` | write | PIO port A control                             |
+//! | `$32` | r/w   | PIO port B data: the user socket               |
+//! | `$33` | write | PIO port B control                             |
 //! | `$38` | r/w   | ADC result / start a conversion                |
+//!
+//! Tatung's *BASIC Reference Manual* lists the same ports under `INP`. The PIO
+//! answers again at `$34-$37`.
+//!
+//! # Tape
+//!
+//! The TC01 has no cassette interface. Tatung's hardware manual lists every
+//! socket in §1.2.1 and appendix C, and none is for tape; its circuit diagram
+//! has no tape circuit; and *An Introduction to the Tatung Einstein* says it
+//! "uses disc storage only". The later Einstein 256 has a cassette input.
 //!
 //! # Keyboard
 //!
@@ -117,7 +133,7 @@
 //! | Keyboard | `$08` | `$20` bit 0 |
 //! | CTC channels 0-3 | the vector written to channel 0, plus 0, 2, 4, 6 | the chip |
 //! | ADC, conversion finished | `$0A` | `$21` bit 0 |
-//! | PIO | not modelled | |
+//! | PIO ports A and B | the vector written to each | the chip |
 //! | Either fire button held | `$0C` | `$25` bit 0 |
 //!
 //! The CTC and PIO supply their own vectors. A 74LS148 priority encoder makes
@@ -152,9 +168,15 @@ use serde::{Deserialize, Serialize};
 
 mod before_ctc;
 mod before_heads;
+mod before_ports;
+mod pio;
+mod ports;
 mod timer;
+mod usart;
 pub use before_ctc::EinsteinBeforeCtc;
 pub use before_heads::EinsteinBeforeHeads;
+pub use before_ports::EinsteinBeforePorts;
+use ports::{ParallelPorts, SerialPort};
 use timer::CounterTimer;
 
 // Einstein's Z80A runs at 4 MHz; the TMS9918A dot clock is 5.369318 MHz.
@@ -300,6 +322,7 @@ enum Device {
     Keyboard,
     Ctc,
     Adc,
+    Pio,
     FireButton,
 }
 
@@ -366,6 +389,10 @@ pub struct Einstein {
     frame_count: u64,
     /// Where the heads of the drives that aren't selected are.
     heads: DriveHeads,
+    /// The 8251 and its RS-232 socket, at ports $10-$17.
+    serial: SerialPort,
+    /// The Z80 PIO at ports $30-$37, and the printer socket.
+    parallel: ParallelPorts,
     /// When `Some`, every I/O port access is appended here (debug trace).
     #[serde(skip)]
     io_trace: Option<Vec<IoEvent>>,
@@ -460,6 +487,8 @@ impl Einstein {
             psg_phase: 0,
             frame_count: 0,
             heads: DriveHeads::default(),
+            serial: SerialPort::new(),
+            parallel: ParallelPorts::new(),
             io_trace: None,
             ay_watch: None,
         }
@@ -468,6 +497,10 @@ impl Einstein {
     /// Re-apply what a saved state does not carry: the floppy controller's
     /// motor and head times, and how far round the disk has turned. Call after
     /// deserialising.
+    ///
+    /// What is plugged into the serial and printer sockets isn't saved either.
+    /// Call [`Self::connect_serial_line`] and [`Self::connect_printer`] as well,
+    /// even to say there is nothing.
     pub fn finish_restore(&mut self) {
         fit_drives(&mut self.fdc);
         self.fdc.set_disk_position(self.cpu_tstates);
@@ -504,8 +537,15 @@ impl Einstein {
         if frame_complete {
             self.frame_count += 1;
         }
-        self.ctc.settle();
+        self.settle();
         self.cpu_tstates - start
+    }
+
+    /// Give the CTC the clocks it is owed, and the 8251 the CTC's.
+    fn settle(&mut self) {
+        self.ctc.settle();
+        let [transmit, receive] = self.ctc.take_serial_clocks();
+        self.serial.clock(transmit, receive);
     }
 
     /// Advance one Z80 T-state. The cadence — two CPU half-cycles, the
@@ -562,7 +602,7 @@ impl Einstein {
     }
 
     /// How many T-states can pass before the one in which the VDP could
-    /// finish a frame, or the CTC or ADC interrupt.
+    /// finish a frame, or the CTC, ADC or PIO interrupt.
     fn quiet_tstates(&self) -> u64 {
         let dots = i64::from(self.vdp.quiet_dots());
         let vdp = (((dots + 1) * CPU_CLOCK_HZ - 1 - self.vdp_accum) / VDP_CLOCK_HZ) as u64;
@@ -570,7 +610,9 @@ impl Einstein {
             0 => u64::MAX,
             tstates => u64::from(tstates - 1),
         };
-        vdp.min(adc).min(u64::from(self.ctc.quiet_clocks()))
+        vdp.min(adc)
+            .min(self.parallel.quiet_tstates())
+            .min(u64::from(self.ctc.quiet_clocks()))
     }
 
     /// The device whose interrupt the Z80 sees: the first in the chain that is
@@ -584,6 +626,10 @@ impl Einstein {
             None
         } else if self.adc_int_enabled && self.adc.finished {
             Some(Device::Adc)
+        } else if self.parallel.pio().interrupt() {
+            Some(Device::Pio)
+        } else if !self.parallel.pio().lets_others_interrupt() {
+            None
         } else if self.fire_int_enabled && self.fire.contains(&true) {
             Some(Device::FireButton)
         } else {
@@ -596,6 +642,7 @@ impl Einstein {
         self.fdc.run(tstates);
         self.ctc.pass(tstates);
         self.adc.run(tstates);
+        self.parallel.run(tstates);
         let accum = self.vdp_accum + i64::from(tstates) * VDP_CLOCK_HZ;
         self.vdp_accum = accum % CPU_CLOCK_HZ;
         self.vdp_frame_wrapped = self.vdp.run((accum / CPU_CLOCK_HZ) as u32);
@@ -610,10 +657,15 @@ impl Einstein {
             Some(BusOp::MemRead) => {
                 let byte = self.mem_read(self.cpu.addr);
                 self.cpu.data_in = byte;
-                // The CTC watches opcode fetches for RETI, `ED 4D`.
+                // The CTC and PIO watch opcode fetches for RETI, `ED 4D`. It
+                // ends the handler of the one higher in the chain.
                 if self.cpu.m1 {
                     if self.prev_opcode_ed && byte == 0x4D {
-                        self.ctc.reti();
+                        if self.ctc.in_service() {
+                            self.ctc.reti();
+                        } else {
+                            self.parallel.pio_mut().reti();
+                        }
                     }
                     self.prev_opcode_ed = byte == 0xED;
                 }
@@ -651,6 +703,7 @@ impl Einstein {
                     Some(Device::Keyboard) => 0x08,
                     Some(Device::Ctc) => self.ctc.acknowledge(),
                     Some(Device::Adc) => 0x0A,
+                    Some(Device::Pio) => self.parallel.pio_mut().acknowledge(),
                     Some(Device::FireButton) => 0x0C,
                     // The request went away before the Z80 answered it.
                     None => 0xFF,
@@ -726,15 +779,18 @@ impl Einstein {
             }
             0x08 => self.vdp.read_data(),
             0x09 => self.vdp.read_status(),
+            port @ 0x10..=0x17 => {
+                self.settle();
+                self.serial.read(port)
+            }
             0x18..=0x1B => self.fdc.read((port & 0x03) as u8),
             // $20: reading clears the keyboard interrupt and returns the
             // joystick fire buttons (bits 0-1), printer status (bits 2-4)
             // and the GRAPH/CTRL/SHIFT modifier keys (bits 5-7, active
-            // low). No joystick/printer here, so the low five bits read
-            // high.
+            // low).
             0x20 => {
                 self.kbd_int_pending = false;
-                let mut data = 0x1F | (self.extra_keys & 0xE0);
+                let mut data = 0x03 | self.parallel.printer_status() | (self.extra_keys & 0xE0);
                 // Fire buttons are active low: joystick 1 on bit 0, joystick 2
                 // on bit 1.
                 if self.fire[0] {
@@ -755,6 +811,7 @@ impl Einstein {
                 0xFF
             }
             port @ 0x28..=0x2F => self.ctc.read(port & 0x03),
+            port @ 0x30..=0x37 => self.parallel.read(port),
             _ => 0xFF,
         }
     }
@@ -773,6 +830,10 @@ impl Einstein {
             }
             0x08 => self.vdp.write_data(value),
             0x09 => self.vdp.write_control(value),
+            port @ 0x10..=0x17 => {
+                self.settle();
+                self.serial.write(port, value);
+            }
             0x18..=0x1B => self.fdc.write((port & 0x03) as u8, value),
             // $20 bit 0 masks the keyboard interrupt (0 = enabled).
             0x20 => self.kbd_int_enabled = value & 0x01 == 0,
@@ -788,6 +849,7 @@ impl Einstein {
                 self.fdc.set_side(value & 0x10);
             }
             port @ 0x28..=0x2F => self.ctc.write(port & 0x03, value),
+            port @ 0x30..=0x37 => self.parallel.write(port, value),
             // ADC0844 channel/mode select, which starts a conversion.
             0x38 => self.adc.write(value),
             _ => {}
@@ -923,6 +985,65 @@ impl Einstein {
     #[must_use]
     pub fn disk(&self, drive: usize) -> Option<&Disk> {
         self.fdc.disk(drive)
+    }
+
+    /// Plug a Centronics printer into the printer socket, or unplug it. A new
+    /// machine has none.
+    pub fn connect_printer(&mut self, connected: bool) {
+        self.parallel.connect_printer(connected);
+    }
+
+    /// Turn the printer off line, or back on. Off line it is busy and takes
+    /// nothing. Does nothing without a printer.
+    pub fn set_printer_offline(&mut self, offline: bool) {
+        self.parallel.set_printer_offline(offline);
+    }
+
+    /// Take the bytes printed since the last call.
+    pub fn take_printed(&mut self) -> Vec<u8> {
+        self.parallel.take_printed()
+    }
+
+    /// Plug a cable into the RS-232 socket, or unplug it. A new machine has
+    /// none, and then the 8251 sends nothing: see `CTS`, which the device at
+    /// the far end asserts for as long as it is there.
+    ///
+    /// The far end always has the speed and framing the 8251 is set to.
+    pub fn connect_serial_line(&mut self, connected: bool) {
+        self.settle();
+        self.serial.connect(connected);
+    }
+
+    /// Whether a cable is plugged into the RS-232 socket.
+    #[must_use]
+    pub fn serial_line_connected(&self) -> bool {
+        self.serial.connected()
+    }
+
+    /// Queue bytes for the far end of the serial line to send. Each takes its
+    /// time on the line, and starts only while the Einstein asserts `RTS`. The
+    /// MOS does that from power-on, whether or not a program is listening.
+    /// Returns `false`, and queues nothing, when no cable is plugged in.
+    pub fn queue_serial_input(&mut self, bytes: &[u8]) -> bool {
+        if self.serial.connected() {
+            self.settle();
+            self.serial.queue(bytes);
+        }
+        self.serial.connected()
+    }
+
+    /// Bytes queued by [`Self::queue_serial_input`] that have not yet started
+    /// on the line.
+    #[must_use]
+    pub fn serial_input_pending(&self) -> usize {
+        self.serial.queued()
+    }
+
+    /// Take the bytes the far end of the serial line has received since the
+    /// last call.
+    pub fn drain_serial_output(&mut self) -> Vec<u8> {
+        self.settle();
+        self.serial.take_received()
     }
 
     /// Press a key at the given (row, column).
@@ -1100,6 +1221,7 @@ impl Z80Machine for Einstein {
         self.fdc.tick();
         self.ctc.pass(1);
         self.adc.run(1);
+        self.parallel.run(1);
 
         let mut frame_complete = false;
         self.vdp_accum += VDP_CLOCK_HZ;
@@ -1125,7 +1247,7 @@ impl emu198x_zilog_z80::Z80Stepper for Einstein {
 
     fn step_tick(&mut self) {
         self.tick_tstate();
-        self.ctc.settle();
+        self.settle();
     }
 }
 
@@ -1353,7 +1475,8 @@ mod tests {
     #[test]
     fn running_ahead_matches_stepping_every_chip() {
         let (mut frames, mut heard, mut commands) = (0, 0, 0);
-        let mut handled = [0_u32; 4];
+        let (mut printed, mut sent, mut received) = (0, 0, 0);
+        let mut handled = [0_u32; 5];
         for seed in 1..=12_u64 {
             let mut state = 0x5EED_3713 * seed;
             let mut rng = move |n: u64| {
@@ -1371,6 +1494,8 @@ mod tests {
                     let data = (0..40 * 10 * 512_u32).map(|n| (n ^ (n >> 8)) as u8);
                     einstein.insert_disk(0, data.collect(), 10, 512, 1);
                 }
+                einstein.connect_printer(seed % 4 != 0);
+                einstein.connect_serial_line(seed % 5 != 0);
                 einstein
             };
             let (mut ahead, mut stepped) = (make(), make());
@@ -1386,15 +1511,20 @@ mod tests {
                     ahead.set_fire_button(1, held);
                     stepped.set_fire_button(1, held);
                 }
+                if rng(16) == 0 {
+                    let bytes = [rng(256) as u8, rng(256) as u8];
+                    ahead.queue_serial_input(&bytes);
+                    received += usize::from(stepped.queue_serial_input(&bytes)) * bytes.len();
+                }
                 (ahead.vdp_frame_wrapped, stepped.vdp_frame_wrapped) = (false, false);
                 while ahead.cpu_tstates < target && !ahead.vdp_frame_wrapped {
                     ahead.run_ahead(target - ahead.cpu_tstates);
                 }
-                ahead.ctc.settle();
+                ahead.settle();
                 while stepped.cpu_tstates < target && !stepped.vdp_frame_wrapped {
                     stepped.tick_tstate();
                 }
-                stepped.ctc.settle();
+                stepped.settle();
                 assert_eq!(
                     (ahead.cpu_tstates, ahead.vdp_frame_wrapped, ahead.cadence_hc),
                     (
@@ -1420,6 +1550,10 @@ mod tests {
                     ahead.ram[usize::from(count)] = 0;
                 }
                 commands += u32::from(stepped.fdc.quiet_cycles() != u32::MAX);
+                let output = [stepped.take_printed(), stepped.drain_serial_output()];
+                printed += output[0].len();
+                sent += output[1].len();
+                assert_eq!([ahead.take_printed(), ahead.drain_serial_output()], output);
                 if stepped.vdp_frame_wrapped || rng(20) == 0 {
                     frames += u32::from(stepped.vdp_frame_wrapped);
                     let sound = stepped.take_audio_buffer();
@@ -1427,6 +1561,7 @@ mod tests {
                     heard += sound.iter().filter(|&&sample| sample != 0.0).count();
                 }
             }
+            received -= stepped.serial_input_pending();
             let pc = stepped.cpu.regs.pc;
             assert!(pc < 0x2000, "seed {seed} left its program: {pc:04X}");
         }
@@ -1434,17 +1569,20 @@ mod tests {
             frames > 60
                 && handled.iter().all(|&count| count > 100)
                 && heard > 10_000
-                && commands > 40,
-            "too little: {frames} frames, {handled:?} interrupts, {heard} samples, {commands} commands"
+                && commands > 40
+                && [printed, sent, received].iter().all(|&count| count > 100),
+            "too little: {frames} frames, {handled:?} interrupts, {heard} samples, {commands} \
+             commands, {printed} printed, {sent} sent, {received} received"
         );
     }
 
-    /// Where [`random_rom`]'s handlers for the keyboard, CTC, ADC and fire
-    /// button count themselves.
-    const HANDLER_COUNTS: [u16; 4] = [0xEF00, 0xEF01, 0xEF02, 0xEF03];
+    /// Where [`random_rom`]'s handlers for the keyboard, CTC, ADC, fire button
+    /// and PIO count themselves.
+    const HANDLER_COUNTS: [u16; 5] = [0xEF00, 0xEF01, 0xEF02, 0xEF03, 0xEF04];
 
-    /// Random use of the VDP, PSG, CTC, ADC, disk controller and paging port,
-    /// with delays and HALTs, under interrupts from every device.
+    /// Random use of the VDP, PSG, CTC, ADC, disk controller, serial and
+    /// parallel chips and paging port, with delays and HALTs, under interrupts
+    /// from every device.
     fn random_rom(rng: &mut impl FnMut(u64) -> u64) -> Vec<u8> {
         fn out(code: &mut Vec<u8>, port: u8, value: u8) {
             code.extend([0x3E, value, 0xD3, port]); // LD A,value : OUT (port),A
@@ -1460,10 +1598,16 @@ mod tests {
             out(&mut code, port, 0); // Interrupts on, and the CTC's vector
         }
         out(&mut code, 0x23, 1); // Drive 0
+        for value in [0x4E, 0x27] {
+            out(&mut code, 0x11, value); // 16 clocks to a bit, 8 data bits
+        }
+        for value in [0x0E, 0x0F, 0x87] {
+            out(&mut code, 0x31, value); // Port A: a vector, output, interrupt
+        }
         code.push(0xFB); // EI
         let start = 0x40 + code.len() as u16;
         while code.len() < 0x1A00 {
-            match rng(20) {
+            match rng(26) {
                 0 | 1 => out(&mut code, 0x08, rng(256) as u8), // VRAM
                 2 | 3 => {
                     // A VDP register or address
@@ -1483,8 +1627,9 @@ mod tests {
                 }
                 6 | 7 => {
                     let port = [
-                        0x02, 0x08, 0x09, 0x18, 0x1B, 0x20, 0x28, 0x29, 0x2A, 0x2B, 0x38,
-                    ][rng(11) as usize];
+                        0x02, 0x08, 0x09, 0x18, 0x1B, 0x20, 0x28, 0x29, 0x2A, 0x2B, 0x38, 0x10,
+                        0x11, 0x30, 0x32,
+                    ][rng(15) as usize];
                     code.extend([0xDB, port, 0x32, rng(256) as u8, 0xE0]);
                 }
                 8 | 12 => {
@@ -1516,6 +1661,15 @@ mod tests {
                         out(&mut code, port, value);
                     }
                 }
+                20 | 21 => out(&mut code, 0x30, rng(256) as u8), // Print
+                22 | 23 => out(&mut code, 0x10, rng(256) as u8), // Send
+                24 => out(&mut code, 0x11, 0x27 | rng(256) as u8 & 0xB8),
+                25 => {
+                    // A quick rate for one direction
+                    let channel = 0x28 + rng(2) as u8;
+                    out(&mut code, channel, 0x47);
+                    out(&mut code, channel, 1 + rng(20) as u8);
+                }
                 11 => code.push(0xFB), // EI
                 // LD B,n : DJNZ
                 _ => code.extend([0x06, 1 + rng(255) as u8, 0x10, 0xFE]),
@@ -1528,7 +1682,7 @@ mod tests {
         // own port : POP AF : EI : RETI
         for (index, (count, port)) in HANDLER_COUNTS
             .into_iter()
-            .zip([[0xDB, 0x20], [0, 0], [0xDB, 0x38], [0xD3, 0x25]])
+            .zip([[0xDB, 0x20], [0, 0], [0xDB, 0x38], [0xD3, 0x25], [0, 0]])
             .enumerate()
         {
             let [lo, hi] = count.to_le_bytes();
@@ -1538,7 +1692,7 @@ mod tests {
                 0xED, 0x4D,
             ]);
         }
-        for (vector, handler) in [0x20, 0x20, 0x20, 0x20, 0x00, 0x40, 0x60]
+        for (vector, handler) in [0x20, 0x20, 0x20, 0x20, 0x00, 0x40, 0x60, 0x80]
             .into_iter()
             .enumerate()
         {
@@ -2105,5 +2259,126 @@ mod tests {
             machine.fdc.run(DISK_WAIT);
             assert_eq!(machine.io_read(0x18) & 0xB9, 0xA0);
         }
+    }
+
+    /// Run until the T-state counter has moved on by at least `tstates`.
+    fn pass(sys: &mut Einstein, tstates: u64) {
+        let target = sys.cpu_tstates + tstates;
+        while sys.cpu_tstates < target {
+            sys.run_ahead(target - sys.cpu_tstates);
+        }
+        sys.settle();
+    }
+
+    /// What the MOS does to the serial chip and its clocks at power-on: 9600
+    /// baud, 8 data bits, two stop bits.
+    fn set_up_serial(sys: &mut Einstein) {
+        for (port, value) in [
+            (0x28, 0x47),
+            (0x28, 13),
+            (0x29, 0x47),
+            (0x29, 13),
+            (0x11, 0xCE),
+            (0x11, 0x27),
+        ] {
+            sys.io_write(port, value);
+        }
+    }
+
+    /// T-states in one bit at 2 MHz / 13 / 16, which Tatung calls 9600 baud.
+    const BIT: u64 = 2 * 13 * 16;
+
+    #[test]
+    fn a_serial_character_takes_its_eleven_bits_at_the_ctc_rate() {
+        let mut sys = Einstein::new(trap_rom());
+        sys.connect_serial_line(true);
+        set_up_serial(&mut sys);
+        assert_eq!(sys.io_read(0x11), 0x05, "ready and empty");
+        sys.io_write(0x10, b'E');
+        sys.io_write(0x17, 0x27); // The same chip again at $17.
+        pass(&mut sys, 11 * BIT - 30);
+        assert!(sys.drain_serial_output().is_empty());
+        pass(&mut sys, 60);
+        assert_eq!(sys.drain_serial_output(), b"E");
+    }
+
+    #[test]
+    fn with_nothing_plugged_in_the_serial_chip_holds_its_character() {
+        let mut sys = Einstein::new(trap_rom());
+        set_up_serial(&mut sys);
+        assert!(!sys.queue_serial_input(b"lost"));
+        sys.io_write(0x10, b'E');
+        pass(&mut sys, 20 * BIT);
+        assert_eq!(sys.io_read(0x11) & 1, 0, "not ready for another");
+        sys.connect_serial_line(true);
+        pass(&mut sys, 12 * BIT);
+        assert_eq!(sys.drain_serial_output(), b"E");
+        assert_eq!(sys.io_read(0x11), 0x05);
+    }
+
+    #[test]
+    fn the_far_end_sends_while_rts_is_asserted() {
+        let mut sys = Einstein::new(trap_rom());
+        sys.connect_serial_line(true);
+        set_up_serial(&mut sys);
+        sys.io_write(0x11, 0x07); // RTS off
+        pass(&mut sys, BIT);
+        assert!(sys.queue_serial_input(b"AB"));
+        pass(&mut sys, 30 * BIT);
+        assert_eq!((sys.serial_input_pending(), sys.io_read(0x11) & 2), (2, 0));
+        sys.io_write(0x11, 0x27);
+        for byte in *b"AB" {
+            pass(&mut sys, 11 * BIT);
+            assert_eq!(sys.io_read(0x11) & 0x3A, 2);
+            assert_eq!(sys.io_read(0x10), byte);
+        }
+        assert_eq!(sys.serial_input_pending(), 0);
+    }
+
+    #[test]
+    fn a_printer_takes_a_byte_and_its_acknowledge_interrupts() {
+        let mut sys = Einstein::new(trap_rom());
+        for value in [0x10, 0x0F, 0x87] {
+            sys.io_write(0x31, value);
+        }
+        assert_eq!(sys.io_read(0x20) & 0x1C, 0x1C, "no printer");
+        sys.io_write(0x30, b'?');
+        pass(&mut sys, 2_000);
+        assert_eq!(sys.interrupting_device(), None, "and no acknowledge");
+
+        sys.connect_printer(true);
+        assert_eq!(sys.io_read(0x20) & 0x1C, 0x10, "on line");
+        sys.io_write(0x30, b'E');
+        sys.io_write(0x34, b'!'); // Missed: the printer is busy.
+        assert_eq!(sys.io_read(0x20) & 0x1C, 0x14);
+        pass(&mut sys, 790);
+        assert_eq!(sys.interrupting_device(), None);
+        pass(&mut sys, 20);
+        assert_eq!(sys.io_read(0x20) & 0x1C, 0x10);
+        assert_eq!(sys.interrupting_device(), Some(Device::Pio));
+        assert_eq!(sys.take_printed(), b"E");
+
+        sys.set_printer_offline(true);
+        assert_eq!(sys.io_read(0x20) & 0x1C, 0x14);
+        sys.io_write(0x30, b'?');
+        assert!(sys.take_printed().is_empty());
+    }
+
+    /// The order on the board: keyboard, CTC, ADC, PIO, fire button.
+    #[test]
+    fn the_pio_sits_between_the_adc_and_the_fire_button() {
+        let mut sys = Einstein::new(trap_rom());
+        for value in [0x10, 0x0F, 0x87] {
+            sys.io_write(0x31, value);
+        }
+        sys.io_write(0x25, 0);
+        sys.set_fire_button(0, true);
+        assert_eq!(sys.interrupting_device(), Some(Device::FireButton));
+        sys.parallel.pio_mut().strobe_port_a();
+        assert_eq!(sys.interrupting_device(), Some(Device::Pio));
+        assert_eq!(sys.parallel.pio_mut().acknowledge(), 0x10);
+        assert_eq!(sys.interrupting_device(), None, "its handler is running");
+        sys.parallel.pio_mut().reti();
+        assert_eq!(sys.interrupting_device(), Some(Device::FireButton));
     }
 }

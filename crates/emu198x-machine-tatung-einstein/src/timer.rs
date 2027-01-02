@@ -9,8 +9,7 @@
 //! | 2 | 2 MHz | channel 3's `CLK/TRG` |
 //! | 3 | channel 2's `ZC/TO` | no pin |
 //!
-//! The chip's own clock is the 4 MHz system clock. The serial chip is not
-//! modelled, so the outputs of channels 0 and 1 go nowhere.
+//! The chip's own clock is the 4 MHz system clock.
 
 use emu198x_zilog_z80_ctc::{Ctc, NUM_CHANNELS};
 use serde::{Deserialize, Serialize};
@@ -62,9 +61,13 @@ pub(crate) struct CounterTimer {
     /// Clocks sure to bring no request, counted from the last one the chip had.
     #[serde(skip)]
     quiet: u32,
-    /// Clocks until channel 2 next reaches zero, once it has been seen to.
+    /// Clocks until channels 0 to 2 next reach zero, for each that has been
+    /// seen to.
     #[serde(skip)]
-    channel_2_ends_in: Option<u32>,
+    ends_in: [Option<u32>; 3],
+    /// Pulses from channels 0 and 1 that the serial chip has not had.
+    #[serde(skip)]
+    serial_clocks: [u32; 2],
 }
 
 impl CounterTimer {
@@ -76,7 +79,8 @@ impl CounterTimer {
             clock_high: false,
             owed: 0,
             quiet: 0,
-            channel_2_ends_in: None,
+            ends_in: [None; 3],
+            serial_clocks: [0; 2],
         }
     }
 
@@ -120,8 +124,8 @@ impl CounterTimer {
             state.constant_follows = value & 0x04 != 0;
         }
         self.chip.write(channel, value);
-        if channel & 3 == 2 {
-            self.channel_2_ends_in = None;
+        if let Some(ends_in) = self.ends_in.get_mut(usize::from(channel & 3)) {
+            *ends_in = None;
         }
         self.quiet = self.clocks_before_a_request();
     }
@@ -134,11 +138,24 @@ impl CounterTimer {
         }
         self.chip.set_trg(3, self.chip.zc_to(2));
         self.chip.tick();
-        self.channel_2_ends_in = if self.chip.zc_to(2) {
-            Some(self.channel_2_period())
-        } else {
-            self.channel_2_ends_in.map(|clocks| clocks - 1)
-        };
+        for channel in 0..3 {
+            let ended = self.chip.zc_to(channel);
+            let index = usize::from(channel);
+            self.ends_in[index] = if ended {
+                Some(self.period(channel))
+            } else {
+                self.ends_in[index].map(|clocks| clocks.saturating_sub(1))
+            };
+            if let Some(pulses) = self.serial_clocks.get_mut(index) {
+                *pulses += u32::from(ended);
+            }
+        }
+    }
+
+    /// The pulses from channels 0 and 1, the serial chip's transmit and receive
+    /// clocks, since the last call. Call [`Self::settle`] first.
+    pub(crate) fn take_serial_clocks(&mut self) -> [u32; 2] {
+        std::mem::take(&mut self.serial_clocks)
     }
 
     /// The same as `clocks` calls to [`Self::tick`].
@@ -152,11 +169,35 @@ impl CounterTimer {
             };
             // Whole turns of every counter leave them as they were.
             self.chip.run(turns);
-            self.channel_2_ends_in = self.channel_2_ends_in.map(|left| left - turns);
+            self.ends_in[2] = self.ends_in[2].map(|left| left - turns);
+            for channel in 0..2 {
+                self.count_serial_clocks(channel, turns);
+            }
             clocks -= turns;
             for _ in 0..(quiet - turns).clamp(1, clocks) {
                 self.tick();
                 clocks -= 1;
+            }
+        }
+    }
+
+    /// Count channel 0 or 1's pulses in `turns` clocks that
+    /// [`Self::free_running_turns`] allowed.
+    fn count_serial_clocks(&mut self, channel: u8, turns: u32) {
+        let index = usize::from(channel);
+        if !self.chip.running(channel) {
+            return;
+        }
+        let period = self.period(channel);
+        if self.chip.counter_mode(channel) {
+            self.serial_clocks[index] += turns / period;
+        } else if let Some(left) = self.ends_in[index] {
+            if turns < left {
+                self.ends_in[index] = Some(left - turns);
+            } else {
+                let past = turns - left;
+                self.serial_clocks[index] += 1 + past / period;
+                self.ends_in[index] = Some(period - past % period);
             }
         }
     }
@@ -174,14 +215,16 @@ impl CounterTimer {
         // An interrupting channel must be seen to reach zero.
         let mut keep = 1;
         for channel in 0..2 {
+            let index = usize::from(channel);
+            let timing = self.chip.running(channel) && !self.chip.counter_mode(channel);
+            if timing && self.ends_in[index].is_none() {
+                return None; // Its first pulse has to be seen.
+            }
             if let Some(edges) = self.chip.quiet_edges(channel) {
                 if !self.chip.counter_mode(channel) {
                     return None; // The next edge starts a timer.
                 }
-                turn = lcm(
-                    turn,
-                    EDGE_CLOCKS * self.channels[usize::from(channel)].counts(),
-                );
+                turn = lcm(turn, self.period(channel));
                 if edges != u32::MAX {
                     keep = turn;
                 }
@@ -198,26 +241,26 @@ impl CounterTimer {
 
     /// Clocks sure to pass before channel 2 next reaches zero.
     fn clocks_before_channel_2_ends(&self) -> u32 {
-        if let Some(clocks) = self.channel_2_ends_in {
+        if let Some(clocks) = self.ends_in[2] {
             clocks - 1
         } else if self.chip.running(2) {
-            u32::from(self.chip.counter(2) - 1) * self.channel_2_count_clocks()
+            u32::from(self.chip.counter(2) - 1) * self.count_clocks(2)
         } else {
             u32::MAX
         }
     }
 
-    /// Clocks between channel 2's zeros.
-    fn channel_2_period(&self) -> u32 {
-        self.channels[2].counts() * self.channel_2_count_clocks()
+    /// Clocks between the zeros of channel 0, 1 or 2.
+    fn period(&self, channel: u8) -> u32 {
+        self.channels[usize::from(channel)].counts() * self.count_clocks(channel)
     }
 
-    /// Clocks channel 2 takes over each count.
-    fn channel_2_count_clocks(&self) -> u32 {
-        if self.chip.counter_mode(2) {
+    /// Clocks channel 0, 1 or 2 takes over each count.
+    fn count_clocks(&self, channel: u8) -> u32 {
+        if self.chip.counter_mode(channel) {
             EDGE_CLOCKS
         } else {
-            self.channels[2].timer_divisor()
+            self.channels[usize::from(channel)].timer_divisor()
         }
     }
 
@@ -236,7 +279,7 @@ impl CounterTimer {
                 if edges < due {
                     return 0;
                 }
-                let pulses = (edges - due).saturating_mul(self.channel_2_period());
+                let pulses = (edges - due).saturating_mul(self.period(2));
                 quiet.min(self.clocks_before_channel_2_ends().saturating_add(pulses))
             }
         }
@@ -250,7 +293,12 @@ impl CounterTimer {
     /// The chip's `IEO` pin, given its `IEI` pin high: low from a request until
     /// the `RETI` that ends its handler.
     pub(crate) fn lets_others_interrupt(&self) -> bool {
-        !self.interrupt() && !self.channels.iter().any(|channel| channel.in_service)
+        !self.interrupt() && !self.in_service()
+    }
+
+    /// Whether a handler is running that one of the chip's interrupts started.
+    pub(crate) fn in_service(&self) -> bool {
+        self.channels.iter().any(|channel| channel.in_service)
     }
 
     /// Accept the chip's interrupt and return its vector.
@@ -327,7 +375,7 @@ mod tests {
 
     #[test]
     fn running_matches_ticking_and_no_interrupt_comes_early() {
-        let (mut requests, mut long_runs, mut chained) = (0, 0, 0);
+        let (mut requests, mut long_runs, mut chained, mut timed) = (0, 0, 0, 0);
         for seed in 1..=15_u64 {
             let mut state = 0x9E37_79B9 * seed;
             let mut rng = move |n: u64| {
@@ -337,6 +385,7 @@ mod tests {
                 (state >> 20) % n
             };
             let (mut run, mut ticked) = (as_the_mos_sets_it(), as_the_mos_sets_it());
+            let mut pulses = [0; 2];
             for turn in 0..300 {
                 if rng(3) == 0 {
                     let channel = rng(4) as u8;
@@ -356,6 +405,9 @@ mod tests {
                 let in_steps = rng(2) == 0;
                 for clock in 1..=clocks {
                     ticked.tick();
+                    for channel in 0..2 {
+                        pulses[usize::from(channel)] += u32::from(ticked.chip.zc_to(channel));
+                    }
                     if clock <= quiet {
                         assert_eq!(ticked.interrupt(), before, "seed {seed}, turn {turn}");
                     }
@@ -370,6 +422,11 @@ mod tests {
                 let channel = rng(4) as u8;
                 assert_eq!(run.read(channel), ticked.chip.read(channel));
                 assert_eq!(saved(&run), saved(&ticked), "seed {seed}, turn {turn}");
+                let counted = run.take_serial_clocks();
+                assert_eq!(counted, pulses, "seed {seed}, turn {turn}");
+                let timers = (0..2).any(|n| ticked.chip.running(n) && !ticked.chip.counter_mode(n));
+                timed += u32::from(timers && counted != [0; 2]);
+                pulses = [0; 2];
                 long_runs += u32::from(quiet > 1000);
                 if ticked.interrupt() {
                     requests += 1;
@@ -384,8 +441,9 @@ mod tests {
             }
         }
         assert!(
-            requests > 500 && long_runs > 120 && chained > 75,
-            "too little: {requests} requests, {long_runs} long runs, {chained} from channel 3"
+            requests > 500 && long_runs > 120 && chained > 75 && timed > 500,
+            "too little: {requests} requests, {long_runs} long runs, {chained} from channel 3, \
+             {timed} turns of timed serial clocks"
         );
     }
 
