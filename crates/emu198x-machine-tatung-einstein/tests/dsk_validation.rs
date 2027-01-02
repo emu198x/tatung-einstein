@@ -314,3 +314,108 @@ fn physical_track_headers_can_differ_from_container_order() {
         assert_eq!(&mounted[1024..], &[0; 1024]);
     }
 }
+
+/// One sector's ID field, `ST1`, `ST2` and size.
+type Recorded = ([u8; 4], u8, u8, usize);
+
+/// An extended image with these sectors on each track, sides interleaved. Each
+/// sector holds its own fill byte.
+fn image_of(sides: u8, tracks: &[Vec<Recorded>]) -> Vec<u8> {
+    let mut image = vec![0; 0x100];
+    image[..34].copy_from_slice(b"EXTENDED CPC DSK File\r\nDisk-Info\r\n");
+    image[0x30] = tracks.len() as u8 / sides;
+    image[0x31] = sides;
+    let mut fill = 0u8;
+    for (place, sectors) in tracks.iter().enumerate() {
+        if sectors.is_empty() {
+            continue;
+        }
+        let mut track = vec![0; 0x100];
+        track[..12].copy_from_slice(b"Track-Info\r\n");
+        track[0x10] = place as u8 / sides;
+        track[0x11] = place as u8 % sides;
+        track[0x15] = sectors.len() as u8;
+        for (index, &(id, st1, st2, size)) in sectors.iter().enumerate() {
+            let entry = &mut track[0x18 + index * 8..][..8];
+            entry[..4].copy_from_slice(&id);
+            entry[4..6].copy_from_slice(&[st1, st2]);
+            entry[6..].copy_from_slice(&(size as u16).to_le_bytes());
+            fill += 1;
+            track.extend(vec![fill; size]);
+        }
+        track.resize(track.len().next_multiple_of(256), 0);
+        image[0x34 + place] = (track.len() / 256) as u8;
+        image.extend(track);
+    }
+    image
+}
+
+/// Every sector on every track, in the order the image has them.
+fn all_sectors(dsk: &[u8]) -> Vec<Vec<(Recorded, Vec<u8>)>> {
+    let image = format198x_amstrad_cpc_dsk::parse_container(dsk).expect("a DSK");
+    let tracks = image.tracks.into_iter().map(|track| track.sectors);
+    tracks
+        .map(|sectors| {
+            let sectors = sectors.into_iter();
+            sectors
+                .map(|s| (([s.c, s.h, s.id, s.n], s.st1, s.st2, s.data.len()), s.data))
+                .collect()
+        })
+        .collect()
+}
+
+#[test]
+fn an_export_keeps_everything_recorded_on_the_disk() {
+    let tracks = [
+        // IDs out of order, twice over, and for another track and side
+        vec![
+            ([0, 0, 9, 2], 0, 0, 512),
+            ([0, 0, 1, 2], 0, 0, 512),
+            ([0, 0, 1, 2], 0, 0, 512),
+            ([77, 1, 255, 2], 0, 0, 512),
+        ],
+        // Every size on one track
+        vec![
+            ([0, 1, 1, 0], 0, 0, 128),
+            ([0, 1, 2, 1], 0, 0, 256),
+            ([0, 1, 3, 2], 0, 0, 512),
+            ([0, 1, 4, 3], 0, 0, 1024),
+        ],
+        // Not formatted
+        vec![],
+        // A deleted-data mark, a bad ID, bad data, and bad deleted data
+        vec![
+            ([1, 1, 1, 1], 0, 0x40, 256),
+            ([1, 1, 2, 1], 0x20, 0, 256),
+            ([1, 1, 3, 1], 0x20, 0x20, 256),
+            ([1, 1, 4, 1], 0x20, 0x60, 256),
+        ],
+    ];
+    let source = image_of(2, &tracks);
+    for drive in 0..4 {
+        let mut machine = Einstein::new(vec![0; 8192]);
+        machine.insert_cpc_dsk(drive, &source).expect("mounts");
+        let export = machine.export_cpc_dsk(drive).expect("exports");
+        assert!(
+            all_sectors(&export) == all_sectors(&source),
+            "drive {drive}"
+        );
+    }
+}
+
+/// An ordinary disk has both sides, every track and its own first ID.
+#[test]
+fn an_ordinary_disk_exports_every_sector() {
+    let tracks: Vec<_> = (0..6)
+        .map(|place| {
+            let sector = |id| ([place / 2, place % 2, id, 2], 0, 0, 512);
+            (0xC1..=0xC5).map(sector).collect()
+        })
+        .collect();
+    let source = image_of(2, &tracks);
+    let mut machine = Einstein::new(vec![0; 8192]);
+    machine.insert_cpc_dsk(0, &source).expect("mounts");
+    assert_eq!(machine.disk(0).expect("a disk").data().len(), 30 * 512);
+    let export = machine.export_cpc_dsk(0).expect("exports");
+    assert!(all_sectors(&export) == all_sectors(&source));
+}

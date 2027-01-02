@@ -147,7 +147,7 @@ use emu198x_western_digital_wd1770::{Disk, HeadTiming, RecordedSector, Wd1770};
 use emu198x_z80_cadence::Z80Machine;
 use emu198x_zilog_z80::{BusOp, Z80};
 use emu198x_zilog_z80_ctc::Ctc;
-use format198x_amstrad_cpc_dsk::{ContainerTrack, DiskSector};
+use format198x_amstrad_cpc_dsk::{ContainerTrack, DiskImage, DiskSector, DiskTrack};
 use serde::{Deserialize, Serialize};
 
 mod before_ctc;
@@ -167,6 +167,14 @@ const VDP_CLOCK_HZ: i64 = 5_369_318;
 const AY_CLOCK_HZ: u32 = 2_000_000;
 const AY_SAMPLE_RATE: u32 = 48_000;
 const AY_SAMPLES_PER_FRAME: usize = 1024;
+
+/// Drives the WD1770 can select.
+const DRIVES: usize = 4;
+
+/// Recorded status for a CRC error, in `ST1` and `ST2`.
+const DATA_ERROR: u8 = 0x20;
+/// Recorded status for a deleted-data mark, in `ST2`.
+const CONTROL_MARK: u8 = 0x40;
 
 /// Number of keyboard matrix rows.
 pub const NUM_KEY_ROWS: usize = 8;
@@ -824,6 +832,56 @@ impl Einstein {
         self.fdc.eject_disk(drive)
     }
 
+    /// The disk in a drive (0-3) as an extended CPCEMU `.DSK` image, with
+    /// everything the machine has written to it.
+    ///
+    /// The image holds every sector the disk does, with its ID, size,
+    /// deleted-data mark and CRC errors. A sector or track the controller is
+    /// still writing is there as it was before the write, because the
+    /// controller puts it on the disk in one go at the end.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the drive is empty, or if the disk holds something a `.DSK`
+    /// image can't: more than 29 sectors on a track, or CRC errors in both
+    /// fields of one sector.
+    pub fn export_cpc_dsk(&self, drive: usize) -> Result<Vec<u8>, String> {
+        let disk = self.disk(drive).ok_or("no disk in the drive")?;
+        encode_cpc_dsk(disk)
+    }
+
+    /// A newly formatted disk, as an extended CPCEMU `.DSK` image: 40 tracks of
+    /// ten 512-byte sectors with IDs 0 to 9, filled with `$E5`. XtalDOS's
+    /// `BACKUP` formats a disk this way, and then adds the system. This one has
+    /// no system on it, so it holds files but can't start the machine.
+    ///
+    /// # Errors
+    ///
+    /// Passes on the encoder's error, which this layout doesn't cause.
+    pub fn blank_cpc_dsk() -> Result<Vec<u8>, String> {
+        let data = vec![0xE5; 40 * 10 * 512];
+        encode_cpc_dsk(&Disk::new(data, 40, 1, 10, 512).with_first_sector_id(0))
+    }
+
+    /// Set the write-protect tab of the disk in a drive (0-3). A disk goes in
+    /// with it off. Does nothing if the drive is empty.
+    pub fn set_write_protected(&mut self, drive: usize, protected: bool) {
+        if let Some(disk) = self.fdc.eject_disk(drive) {
+            self.fdc.insert_disk(drive, disk.write_protected(protected));
+        }
+    }
+
+    /// Take the disks out of another machine's drives and put them in the same
+    /// drives of this one, as they are. A drive that is empty there is left
+    /// alone here.
+    pub fn take_disks_from(&mut self, other: &mut Self) {
+        for drive in 0..DRIVES {
+            if let Some(disk) = other.fdc.eject_disk(drive) {
+                self.fdc.insert_disk(drive, disk);
+            }
+        }
+    }
+
     /// Inspect the parsed disk mounted in one of the four WD1770 positions.
     #[must_use]
     pub fn disk(&self, drive: usize) -> Option<&Disk> {
@@ -1122,8 +1180,6 @@ fn grid_disk(tracks: &[Option<ContainerTrack>], sides: usize) -> Option<Disk> {
 /// data is not as long as the ID says. Some images do that to hold several
 /// readings of a sector that never reads the same twice.
 fn recorded_sector(sector: DiskSector) -> Result<RecordedSector, String> {
-    const DATA_ERROR: u8 = 0x20;
-    const CONTROL_MARK: u8 = 0x40;
     if sector.st1 & !DATA_ERROR != 0 || sector.st2 & !(DATA_ERROR | CONTROL_MARK) != 0 {
         return Err("DSK recorded sector status is unsupported".into());
     }
@@ -1139,6 +1195,86 @@ fn recorded_sector(sector: DiskSector) -> Result<RecordedSector, String> {
         .with_deleted_mark(sector.st2 & CONTROL_MARK != 0)
         .with_id_crc_error(in_id)
         .with_data_crc_error(in_data))
+}
+
+/// A disk as an extended `.DSK` image: the reverse of [`parse_cpc_dsk`].
+///
+/// The encoder fills in what a [`Disk`] doesn't hold, such as the gaps and the
+/// image's creator.
+fn encode_cpc_dsk(disk: &Disk) -> Result<Vec<u8>, String> {
+    let sides = disk.sides();
+    let tracks = (0..sides)
+        .map(|side| {
+            (0..disk.tracks())
+                .map(|track| {
+                    let sectors = match disk.recorded_track(track, side) {
+                        Some(sectors) => sectors.iter().map(dsk_sector).collect(),
+                        None => grid_sectors(disk, track, side),
+                    };
+                    Ok(DiskTrack { sectors: sectors? })
+                })
+                .collect()
+        })
+        .collect::<Result<_, String>>()?;
+    format198x_amstrad_cpc_dsk::encode_extended(&DiskImage {
+        sides: u8::try_from(sides).map_err(|_| "too many sides for a DSK")?,
+        tracks_per_side: u8::try_from(disk.tracks()).map_err(|_| "too many tracks for a DSK")?,
+        tracks,
+    })
+}
+
+/// A recorded sector with the status a uPD765 would give after reading it: the
+/// reverse of [`recorded_sector`].
+fn dsk_sector(sector: &RecordedSector) -> Result<DiskSector, String> {
+    let [c, h, id, n] = sector.id();
+    let (in_id, in_data) = (sector.has_id_crc_error(), sector.has_data_crc_error());
+    if in_id && in_data {
+        return Err(format!(
+            "sector {id} has CRC errors in both its fields, which a DSK can't record"
+        ));
+    }
+    let flag = |is_set: bool, bit: u8| if is_set { bit } else { 0 };
+    Ok(DiskSector {
+        c,
+        h,
+        id,
+        n,
+        st1: flag(in_id || in_data, DATA_ERROR),
+        st2: flag(in_data, DATA_ERROR) | flag(sector.is_deleted(), CONTROL_MARK),
+        data: sector.data().to_vec(),
+    })
+}
+
+/// One track of a flat disk, in order of sector ID. IDs run from the disk's
+/// first, and the track and side in them are the real ones.
+fn grid_sectors(disk: &Disk, track: usize, side: usize) -> Result<Vec<DiskSector>, String> {
+    let (count, size) = (disk.sectors_per_track(), disk.sector_size());
+    let n = (0..=3)
+        .find(|&n| 128 << n == size)
+        .ok_or_else(|| format!("a DSK can't hold {size}-byte sectors"))?;
+    let start = (track * disk.sides() + side) * count * size;
+    let bytes = disk
+        .data()
+        .get(start..start + count * size)
+        .ok_or("the disk is shorter than its tracks")?;
+    bytes
+        .chunks_exact(size)
+        .enumerate()
+        .map(|(index, data)| {
+            let number = |value: usize| {
+                u8::try_from(value).map_err(|_| "a sector ID is over 255".to_owned())
+            };
+            Ok(DiskSector {
+                c: number(track)?,
+                h: number(side)?,
+                id: number(usize::from(disk.first_sector_id()) + index)?,
+                n,
+                st1: 0,
+                st2: 0,
+                data: data.to_vec(),
+            })
+        })
+        .collect()
 }
 
 /// One captured I/O port access, for the debug trace.
@@ -1615,6 +1751,126 @@ mod tests {
             0,
             "BUSY clears after the transfer"
         );
+    }
+
+    /// Write Sector through the ports, on a drive, track 0 side 0.
+    fn write_sector(sys: &mut Einstein, drive: u8, sector: u8, command: u8, value: u8) {
+        sys.io_write(0x23, 1 << drive);
+        sys.io_write(0x18, 0x00); // Restore
+        sys.fdc.run(DISK_WAIT);
+        sys.io_write(0x1A, sector);
+        sys.io_write(0x18, command);
+        sys.fdc.run(DISK_WAIT);
+        for _ in 0..512 {
+            sys.io_write(0x1B, value);
+        }
+        sys.fdc.run(DISK_WAIT);
+    }
+
+    fn sectors(dsk: &[u8]) -> Vec<(u8, u8, Vec<u8>)> {
+        let image = format198x_amstrad_cpc_dsk::parse(dsk).expect("a DSK");
+        let tracks = image.tracks.into_iter().flatten();
+        let sectors = tracks.flat_map(|track| track.sectors);
+        sectors.map(|s| (s.id, s.st2, s.data)).collect()
+    }
+
+    #[test]
+    fn each_drive_exports_what_was_written_to_it() {
+        let blank = Einstein::blank_cpc_dsk().expect("encodes");
+        for drive in 0..DRIVES {
+            let mut sys = Einstein::new(trap_rom());
+            for other in 0..DRIVES {
+                sys.insert_cpc_dsk(other, &blank).expect("a disk");
+            }
+            write_sector(&mut sys, drive as u8, 3, 0xA0, 0x5A);
+            for other in 0..DRIVES {
+                let export = sys.export_cpc_dsk(other).expect("exports");
+                if other != drive {
+                    assert!(export == blank, "drive {other} after drive {drive}");
+                    continue;
+                }
+                let mut expected = sectors(&blank);
+                expected[3].2.fill(0x5A);
+                assert!(sectors(&export) == expected, "drive {drive}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_protected_disk_is_exported_as_it_went_in() {
+        let blank = Einstein::blank_cpc_dsk().expect("encodes");
+        let mut sys = Einstein::new(trap_rom());
+        sys.insert_cpc_dsk(0, &blank).expect("a disk");
+        sys.set_write_protected(0, true);
+        write_sector(&mut sys, 0, 3, 0xA0, 0x5A);
+        assert_ne!(sys.io_read(0x18) & 0x40, 0, "Write Protect");
+        assert!(sys.export_cpc_dsk(0).expect("exports") == blank);
+    }
+
+    /// A deleted-data mark written by the machine, on a disk that keeps them.
+    #[test]
+    fn a_deleted_sector_the_machine_wrote_is_exported_as_one() {
+        let mut dsk = Einstein::blank_cpc_dsk().expect("encodes");
+        dsk[0x118 + 8 * 9 + 2] = 200; // Sector 9's ID
+        let mut sys = Einstein::new(trap_rom());
+        sys.insert_cpc_dsk(0, &dsk).expect("a disk");
+        write_sector(&mut sys, 0, 200, 0xA1, 0x5A);
+        let export = sectors(&sys.export_cpc_dsk(0).expect("exports"));
+        assert!(export[9] == (200, CONTROL_MARK, vec![0x5A; 512]));
+        assert!(export[..9] == sectors(&dsk)[..9]);
+    }
+
+    /// Write Track, with one sector of 128 bytes. A DSK that isn't a plain grid
+    /// keeps any layout.
+    #[test]
+    fn a_track_formatted_another_way_is_exported() {
+        let mut dsk = Einstein::blank_cpc_dsk().expect("encodes");
+        dsk[0x118 + 8 * 9 + 2] = 200;
+        let mut sys = Einstein::new(trap_rom());
+        sys.insert_cpc_dsk(0, &dsk).expect("a disk");
+        sys.io_write(0x23, 1);
+        sys.io_write(0x18, 0x00);
+        sys.fdc.run(DISK_WAIT);
+        sys.io_write(0x18, 0xF0);
+        while !sys.fdc.drq() {
+            sys.fdc.tick();
+        }
+        let mut track = vec![0x4E; 60];
+        track.extend([0, 0, 0, 0xF5, 0xF5, 0xF5, 0xFE, 7, 1, 66, 0, 0xF7]);
+        track.extend([0x4E; 22]);
+        track.extend([0, 0, 0, 0xF5, 0xF5, 0xF5, 0xFB]);
+        track.extend([0x33; 128]);
+        track.push(0xF7);
+        track.resize(7000, 0x4E);
+        for byte in track {
+            sys.io_write(0x1B, byte);
+        }
+        sys.fdc.run(DISK_WAIT);
+
+        let export = sys.export_cpc_dsk(0).expect("exports");
+        let image = format198x_amstrad_cpc_dsk::parse(&export).expect("a DSK");
+        let [sector] = image.tracks[0][0].sectors.as_slice() else {
+            panic!("{:?}", image.tracks[0][0].sectors.len());
+        };
+        let id = [sector.c, sector.h, sector.id, sector.n];
+        assert_eq!(id, [7, 1, 66, 0]);
+        assert_eq!(sector.data, [0x33; 128]);
+        assert_eq!(image.tracks[0][1].sectors.len(), 10, "the next track");
+    }
+
+    #[test]
+    fn what_a_dsk_cannot_hold_is_an_error() {
+        let sector = || RecordedSector::new([0, 0, 1, 0], vec![0; 128]).expect("a sector");
+        let both = sector().with_id_crc_error(true).with_data_crc_error(true);
+        for (track, reason) in [
+            (vec![both], "both its fields"),
+            (vec![sector(); 30], "sector information"),
+        ] {
+            let error = encode_cpc_dsk(&Disk::from_recorded_tracks(vec![track], 1))
+                .expect_err("can't be held");
+            assert!(error.contains(reason), "{error}");
+        }
+        assert!(Einstein::new(trap_rom()).export_cpc_dsk(0).is_err());
     }
 
     /// Between frames the CTC may be owed clocks, which a save has to include.
