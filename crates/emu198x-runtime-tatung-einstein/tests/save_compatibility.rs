@@ -1,5 +1,29 @@
 //! Saves from earlier versions still load.
 //!
+//! `fixtures/save-v10/tatung-einstein.state` was made by 0.49.6 from crates.io,
+//! the last version without an 8251 or a PIO. Its ROM is this program, written
+//! for the test:
+//!
+//! ```text
+//!       LD SP,$F000
+//!       LD A,$01 : LD I,A : IM 2
+//!       ; Each value to its port, as the MOS sets them: $47 and 13 to $28 and
+//!       ; $29, $CE and $27 to $11, and $10, $0F and $87 to $31
+//!       LD A,$5A : LD ($9000),A
+//!       EI
+//! wait: LD A,($9001) : OR A : JR Z,wait      ; the save was made here
+//!       XOR A : LD ($9001),A
+//!       LD A,'E' : OUT ($30),A
+//! ack:  LD A,($9002) : OR A : JR Z,ack       ; until the printer has it
+//!       XOR A : LD ($9002),A
+//!       LD A,'!' : OUT ($30),A
+//! busy: IN A,($11) : RRCA : JR NC,busy
+//!       LD A,'S' : OUT ($10),A
+//!       JR wait
+//!       ; The PIO's handler, whose address is at $0110
+//!       PUSH AF : LD A,1 : LD ($9002),A : POP AF : EI : RETI
+//! ```
+//!
 //! `fixtures/save-v9/tatung-einstein.state` was made by 0.49.5 from crates.io,
 //! the last version whose four drives shared one head position. The disk in
 //! drive 0 has one sector on each track, filled with the track's number. The
@@ -38,13 +62,35 @@
 //!       JR loop
 //! ```
 
-use emu198x_runtime_tatung_einstein::{EinsteinRuntime, Model};
+mod common;
+
+use common::Kept;
+use emu198x_runtime_tatung_einstein::{EinsteinRuntime, Model, PortOutput};
 use emu198x_shell::{
     HostIo, MachineCore, MachineTime, NullAudioSink, NullFrameSink, NullTraceSink,
 };
 
+const SAVE_V10: &[u8] = include_bytes!("fixtures/save-v10/tatung-einstein.state");
 const SAVE_V9: &[u8] = include_bytes!("fixtures/save-v9/tatung-einstein.state");
 const SAVE_V7: &[u8] = include_bytes!("fixtures/save-v7/tatung-einstein.state");
+
+/// What a program set up before the save, as the MOS does, it finds set up.
+#[test]
+fn a_version_10_save_carries_on_to_print_and_send() {
+    assert_eq!(SAVE_V10[0], 10);
+    let (paper, line) = (Kept::default(), Kept::default());
+    let mut runtime = EinsteinRuntime::blank(Model::Einstein);
+    runtime.connect_printer(PortOutput::new(paper.clone()));
+    runtime.connect_serial(PortOutput::new(line.clone()));
+    runtime.restore(SAVE_V10).expect("loads");
+    run(&mut runtime, 200_000);
+    assert_eq!((paper.take(), line.take()), (vec![], vec![]));
+    let machine = runtime.machine_mut().expect("machine");
+    assert_eq!(machine.peek(0x9000), 0x5A, "as it was saved");
+    machine.poke(0x9001, 1);
+    run(&mut runtime, 200_000);
+    assert_eq!((paper.take(), line.take()), (b"E!".into(), b"S".into()));
+}
 
 #[test]
 fn a_version_7_save_carries_on_with_the_ctc_reset() {
@@ -63,9 +109,9 @@ fn a_version_7_save_carries_on_with_the_ctc_reset() {
 
     // Saving it again gives a current save, which carries on the same way.
     let current = runtime.snapshot().expect("saves");
-    assert_eq!(current[0], 10);
+    assert_eq!(current[0], 11);
     let mut again = EinsteinRuntime::blank(Model::Einstein);
-    again.restore(&current).expect("version 10 loads");
+    again.restore(&current).expect("version 11 loads");
     assert_eq!(again.snapshot().expect("saves"), current);
 }
 
@@ -89,9 +135,9 @@ fn a_version_8_or_9_save_carries_on_reading_the_same_track() {
 
             // And the same again from a current save.
             let current = runtime.snapshot().expect("saves");
-            assert_eq!(current[0], 10);
+            assert_eq!(current[0], 11);
             runtime = EinsteinRuntime::blank(Model::Einstein);
-            runtime.restore(&current).expect("version 10 loads");
+            runtime.restore(&current).expect("version 11 loads");
             assert_eq!(runtime.snapshot().expect("saves"), current);
         }
     }
