@@ -121,3 +121,124 @@ fn a_save_keeps_a_disk_with_unusual_sectors() {
     assert_eq!(sectors(&loaded)[0][0].id(), [0, 0, 200, 2]);
     assert!(sectors(&loaded)[0][0].is_deleted());
 }
+
+fn load(runtime: &mut EinsteinRuntime, dsk: &[u8], writable: bool) {
+    let mut media = MediaSet::new();
+    media.push(MediaImage::new("floppy-0", MediaKind::Disk, dsk).writable(writable));
+    runtime.load_media(&media).expect("DSK should load");
+}
+
+/// A MOS that fills sector 0 of track 0 with `$A5`.
+///
+/// ```text
+///       LD SP,$F000
+///       LD A,$01 : OUT ($23),A    ; drive 0
+///       LD A,$00 : OUT ($18),A    ; Restore
+///       CALL wait
+///       LD A,$00 : OUT ($1A),A    ; sector 0
+///       LD A,$A0 : OUT ($18),A    ; Write Sector
+/// data: IN A,($18) : BIT 0,A : JR Z,done
+///       BIT 1,A : JR Z,data
+///       LD A,$A5 : OUT ($1B),A : JR data
+/// done: JR done
+/// wait: LD B,0 : DJNZ $           ; let the command start
+/// busy: IN A,($18) : BIT 0,A : JR NZ,busy
+///       RET
+/// ```
+fn writing_runtime() -> EinsteinRuntime {
+    let mut rom = vec![0; 8 * 1024];
+    let program = [
+        0x31, 0x00, 0xF0, 0x3E, 0x01, 0xD3, 0x23, 0x3E, 0x00, 0xD3, 0x18, 0xCD, 0x28, 0x00, 0x3E,
+        0x00, 0xD3, 0x1A, 0x3E, 0xA0, 0xD3, 0x18, 0xDB, 0x18, 0xCB, 0x47, 0x28, 0x0A, 0xCB, 0x4F,
+        0x28, 0xF6, 0x3E, 0xA5, 0xD3, 0x1B, 0x18, 0xF0, 0x18, 0xFE, 0x06, 0x00, 0x10, 0xFE, 0xDB,
+        0x18, 0xCB, 0x47, 0x20, 0xFA, 0xC9,
+    ];
+    rom[..program.len()].copy_from_slice(&program);
+    EinsteinRuntime::new(Model::Einstein, rom).expect("runtime should construct")
+}
+
+fn run(runtime: &mut EinsteinRuntime, frames: u64) {
+    use emu198x_shell::{HostIo, MachineTime, NullAudioSink, NullFrameSink, NullTraceSink};
+    let target = MachineTime::new(runtime.time().get() + frames * Model::Einstein.frame_ticks());
+    let mut host = HostIo {
+        input_events: &[],
+        frame_sink: &mut NullFrameSink,
+        audio_sink: &mut NullAudioSink,
+        trace_sink: &mut NullTraceSink,
+    };
+    runtime.run_until(target, &mut host).expect("runs");
+}
+
+/// The first bytes of the first sector of an exported disk.
+fn first_sector(dsk: &[u8]) -> &[u8] {
+    &dsk[0x200..0x400]
+}
+
+#[test]
+fn what_the_machine_wrote_is_exported_and_loads_again() {
+    let dsk = synthetic_dsk(5, 10);
+    let mut runtime = writing_runtime();
+    load(&mut runtime, &dsk, true);
+    run(&mut runtime, 150);
+    let export = runtime.export_media("floppy-0", "dsk").expect("exports");
+    assert_eq!(first_sector(&export), [0xA5; 512]);
+    assert_eq!(export[0x400..0x600], dsk[0x400..0x600], "the next sector");
+    assert!(runtime.export_media("floppy-0", "edsk").expect("exports") == export);
+
+    let mut fresh = loaded_runtime();
+    load(&mut fresh, &export, false);
+    assert!(fresh.export_media("floppy-0", "dsk").expect("exports") == export);
+
+    // A saved state and a reset both keep it.
+    let save = runtime.snapshot().expect("saves");
+    fresh.restore(&save).expect("loads");
+    assert!(fresh.export_media("floppy-0", "dsk").expect("exports") == export);
+    fresh.reset(ResetKind::Hard);
+    assert!(fresh.export_media("floppy-0", "dsk").expect("exports") == export);
+}
+
+/// A disk is protected unless it is loaded as writable, as on other machines.
+/// The setting lasts through a reset, and applies to a disk loaded before the
+/// ROM.
+#[test]
+fn a_disk_is_write_protected_unless_asked() {
+    let dsk = synthetic_dsk(5, 10);
+    for writable in [false, true] {
+        let mut runtime = writing_runtime();
+        load(&mut runtime, &dsk, writable);
+        runtime.reset(ResetKind::Hard);
+        run(&mut runtime, 150);
+        let export = runtime.export_media("floppy-0", "dsk").expect("exports");
+        let changed = first_sector(&export) != first_sector(&dsk);
+        assert_eq!(changed, writable);
+
+        let mut early = EinsteinRuntime::blank(Model::Einstein);
+        load(&mut early, &dsk, writable);
+        assert!(early.export_media("floppy-0", "dsk").is_err(), "no machine");
+        early.set_rom(vec![0; 8 * 1024]).expect("a ROM");
+        let disk = early.machine().and_then(|machine| machine.disk(0));
+        assert_eq!(disk.expect("a disk").is_write_protected(), !writable);
+    }
+}
+
+#[test]
+fn an_export_that_cannot_be_made_is_refused() {
+    let mut runtime = loaded_runtime();
+    let capability = emu198x_shell::capability::ids::MEDIA_EXPORT;
+    let capability = emu198x_shell::known_capability(capability);
+    assert!(runtime.capabilities().contains(&capability));
+    assert!(matches!(
+        runtime.export_media("floppy-0", "dsk"),
+        Err(MachineError::InvalidMedia { .. })
+    ));
+    load(&mut runtime, &synthetic_dsk(1, 1), false);
+    assert!(runtime.export_media("floppy-0", "dsk").is_ok());
+    assert!(matches!(
+        runtime.export_media("floppy-0", "trd"),
+        Err(MachineError::InvalidMedia { .. })
+    ));
+    assert!(matches!(
+        runtime.export_media("floppy-1", "dsk"),
+        Err(MachineError::UnknownMediaSlot { .. })
+    ));
+}

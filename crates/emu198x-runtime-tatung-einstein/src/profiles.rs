@@ -52,6 +52,9 @@ impl Model {
 
 pub const ROM_FIRMWARE_ID: &str = "tatung-einstein-mos";
 
+/// The slot of the built-in drive.
+pub(crate) const DISK_SLOT: &str = "floppy-0";
+
 #[must_use]
 pub fn profiles() -> Vec<MachineProfile> {
     vec![profile_for(Model::Einstein)]
@@ -74,7 +77,7 @@ pub fn profile_for(model: Model) -> MachineProfile {
             false,
         )],
         media_slots: vec![MediaSlot::new(
-            "floppy-0",
+            DISK_SLOT,
             "Floppy Drive 0",
             MediaKind::Disk,
             false,
@@ -85,6 +88,7 @@ pub fn profile_for(model: Model) -> MachineProfile {
             known_capability("keyboard-input"),
             known_capability("ay-audio"),
             known_capability("scripted-input"),
+            known_capability(emu198x_shell::capability::ids::MEDIA_EXPORT),
         ]),
     }
 }
