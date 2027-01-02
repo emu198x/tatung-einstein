@@ -32,7 +32,8 @@ wires together:
 - **Floppy:** a WD1770 at ports `$18-$1B` with drive select at `$23`, and a
   CPCEMU DSK reader. A disk whose tracks are not a plain grid keeps each
   track's own sectors, with the IDs, deleted-data marks and CRC errors recorded
-  on them. A one-sided disk ignores the side line, as the built-in drive's one
+  on them. A disk can be exported as a new DSK, with what the machine wrote to
+  it. A one-sided disk ignores the side line, as the built-in drive's one
   head does.
 - **Analogue joysticks:** an ADC0844 at port `$38`, which takes 40
   microseconds over each conversion.
@@ -83,6 +84,7 @@ hardware.
 | Keyboard | The real MOS ROM: the test types a word and reads it off the VDP screen. Ignored by default. Board. For the runtime's key table, a source comment says each cell was probed against the real MOS and the non-printing keys cross-checked against MAME's `tatung/einstein.cpp`. |
 | Disk boot | The real MOS and a real CPCEMU `.dsk` from the TOSEC and MAME `einstein_flop` sets. Ctrl-BREAK starts the load. Ignored by default. Board. The runtime has a test for the same keyboard route; it also needs the real MOS and is ignored by default. |
 | DSK reading | Synthetic DSK images, including malformed ones, which must fail before replacing a mounted disk. The tests name no outside source. Board and runtime. |
+| Disk export | Synthetic DSK images with odd IDs, mixed sizes, CRC errors and deleted-data marks, which must come out as they went in. With the real MOS, XtalDOS and Xtal BASIC: a saved program loads from the export in another machine, and a disk `BACKUP` formatted starts one. Those two are ignored by default. Board and runtime. |
 | Analogue joystick reads | The crate's own expectations. The source says the decode is adapted from MAME's `adc0844` device. Board. |
 | CTC wiring | The rates the service manual gives for the MOS's settings of channels 0 to 2. With the real MOS, an ignored test sees its clock interrupt once a second. Board. |
 | Interrupts | A guest program written for this project, checked against the order and masks in the service manual, and the vectors its circuit diagram gives. Board. |
@@ -141,9 +143,10 @@ These are places where I don't know that the crates are right.
 - **A second floppy drive.** The controller supports more drives, but only one
   can be mounted.
   ([emu198x#275](https://github.com/emu198x/emu198x/issues/275))
-- **Saving a modified disk.** Exporting a changed DSK to a new file is not
-  done.
-  ([emu198x#276](https://github.com/emu198x/emu198x/issues/276))
+- **Sector order on a plain disk.** A disk that is a plain grid is kept in
+  order of sector ID. An export has that order, not the one in the image that
+  was loaded. A track the image left out is exported full of zeros, which is how
+  it reads. Formatting such a disk with another layout has no effect.
 - **Three more decoded blocks.** The source records these as not implemented:
   the serial interface (`$10-$17`), ALPH (`$22`) and the PIO (`$30-$37`), with
   the PIO's interrupts.
