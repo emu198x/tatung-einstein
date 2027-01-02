@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.49.7](https://github.com/emu198x/tatung-einstein/compare/emu198x-runtime-tatung-einstein-v0.49.6...emu198x-runtime-tatung-einstein-v0.49.7) - 2027-01-02
+
+### Added
+
+- send what the Einstein prints and transmits to the host
+- give the Einstein its printer and RS-232 ports
+
 ## [0.49.6](https://github.com/emu198x/tatung-einstein/compare/emu198x-runtime-tatung-einstein-v0.49.5...emu198x-runtime-tatung-einstein-v0.49.6) - 2027-01-02
 
 ### Added
