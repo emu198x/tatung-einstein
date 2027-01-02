@@ -6,12 +6,17 @@
 //! SG-1000 / Game Boy shape: a borrowing envelope for encode (no clone), an
 //! owning envelope for decode.
 
-use emu198x_machine_tatung_einstein::{Einstein, EinsteinBeforeCtc, EinsteinBeforeHeads};
+use emu198x_machine_tatung_einstein::{
+    Einstein, EinsteinBeforeCtc, EinsteinBeforeHeads, EinsteinBeforePorts,
+};
 use emu198x_shell::{MachineCore, MachineError, MachineTime};
 use serde::{Deserialize, Serialize};
 
 use crate::runtime::EinsteinRuntime;
 
+/// Bumped to 11 when the machine gained its 8251 and PIO. Version 10 still
+/// loads: see [`EinsteinBeforePorts`].
+///
 /// Bumped to 10 when each drive gained its own head position. Version 9 still
 /// loads: see [`EinsteinBeforeHeads`].
 ///
@@ -32,7 +37,10 @@ use crate::runtime::EinsteinRuntime;
 /// Bumped to 5 when the fictional NTSC configuration and its serialised region
 /// field were removed. The TC-01 is a PAL-only machine; accepting a version-4
 /// payload would decode the following fields at the wrong offsets.
-const SNAPSHOT_VERSION: u16 = 10;
+const SNAPSHOT_VERSION: u16 = 11;
+
+/// The last version whose machine had no 8251 or PIO.
+const VERSION_BEFORE_PORTS: u16 = 10;
 
 /// The last version whose drives shared one head position.
 const VERSION_BEFORE_HEADS: u16 = 9;
@@ -81,6 +89,7 @@ pub(crate) fn decode(runtime: &mut EinsteinRuntime, bytes: &[u8]) -> Result<(), 
     })?;
     let snapshot = match version {
         SNAPSHOT_VERSION => decode_as(bytes)?,
+        VERSION_BEFORE_PORTS => decode_old::<EinsteinBeforePorts>(bytes)?,
         VERSION_BEFORE_RECORDED_TRACKS | VERSION_BEFORE_HEADS => {
             decode_old::<EinsteinBeforeHeads>(bytes)?
         }

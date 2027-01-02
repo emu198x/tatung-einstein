@@ -8,6 +8,7 @@ use emu198x_shell::{
 };
 
 use crate::input::apply_input_event;
+use crate::output::PortOutput;
 use crate::profiles::{DISK_SLOTS, Model, ROM_FIRMWARE_ID, profile_for};
 use crate::snapshot;
 use emu198x_shell::display::Display;
@@ -76,6 +77,10 @@ pub struct EinsteinRuntime {
     rgba_width: u32,
     rgba_height: u32,
     controller_cache: crate::input::ControllerCache,
+    /// The printer and the serial cable, if they are plugged in. They stay
+    /// through a reset and a restored save.
+    printer: Option<PortOutput>,
+    serial: Option<PortOutput>,
 }
 
 impl EinsteinRuntime {
@@ -92,6 +97,8 @@ impl EinsteinRuntime {
             rgba_width: 0,
             rgba_height: 0,
             controller_cache: crate::input::ControllerCache::default(),
+            printer: None,
+            serial: None,
         }
     }
 
@@ -154,6 +161,90 @@ impl EinsteinRuntime {
         self.model
     }
 
+    /// Plug a Centronics printer into the printer socket, sending what it
+    /// prints to `output`. Returns the output of one already there.
+    pub fn connect_printer(&mut self, output: PortOutput) -> Option<PortOutput> {
+        self.pass_on_output();
+        let old = self.printer.replace(output);
+        self.plug_in_ports();
+        old
+    }
+
+    /// Unplug the printer and return its output.
+    pub fn disconnect_printer(&mut self) -> Option<PortOutput> {
+        self.pass_on_output();
+        let old = self.printer.take();
+        self.plug_in_ports();
+        old
+    }
+
+    /// Why the printer went off line, if its output could not be written.
+    #[must_use]
+    pub fn printer_error(&self) -> Option<&str> {
+        self.printer.as_ref().and_then(PortOutput::error)
+    }
+
+    /// Plug a cable into the RS-232 socket, sending what the Einstein
+    /// transmits to `output`. Returns the output of one already there.
+    ///
+    /// For the other direction, see
+    /// [`Einstein::queue_serial_input`](emu198x_machine_tatung_einstein::Einstein::queue_serial_input).
+    pub fn connect_serial(&mut self, output: PortOutput) -> Option<PortOutput> {
+        self.pass_on_output();
+        let old = self.serial.replace(output);
+        self.plug_in_ports();
+        old
+    }
+
+    /// Unplug the RS-232 cable and return its output.
+    pub fn disconnect_serial(&mut self) -> Option<PortOutput> {
+        self.pass_on_output();
+        let old = self.serial.take();
+        self.plug_in_ports();
+        old
+    }
+
+    /// Why the cable was unplugged, if its output could not be written.
+    #[must_use]
+    pub fn serial_error(&self) -> Option<&str> {
+        self.serial.as_ref().and_then(PortOutput::error)
+    }
+
+    /// Give the machine the devices this session has plugged in.
+    fn plug_in_ports(&mut self) {
+        if let Some(machine) = self.machine.as_deref_mut() {
+            machine.connect_printer(self.printer.is_some());
+            let printer_failed = self
+                .printer
+                .as_ref()
+                .is_some_and(|out| out.error().is_some());
+            machine.set_printer_offline(printer_failed);
+            let cable = self
+                .serial
+                .as_ref()
+                .is_some_and(|out| out.error().is_none());
+            machine.connect_serial_line(cable);
+        }
+    }
+
+    /// Write out what the machine has printed and sent.
+    fn pass_on_output(&mut self) {
+        let Some(machine) = self.machine.as_deref_mut() else {
+            return;
+        };
+        if let Some(printer) = &mut self.printer
+            && !printer.write(&machine.take_printed())
+        {
+            machine.set_printer_offline(true);
+        }
+        if let Some(serial) = &mut self.serial
+            && !serial.write(&machine.drain_serial_output())
+            && machine.serial_line_connected()
+        {
+            machine.connect_serial_line(false);
+        }
+    }
+
     pub(crate) fn set_time(&mut self, time: MachineTime) {
         self.time = time;
     }
@@ -172,7 +263,9 @@ impl EinsteinRuntime {
             self.rgba_height = height;
             self.rgba_framebuffer = vec![0; (width * height * 4) as usize];
         }
+        self.pass_on_output();
         self.machine = machine.map(Box::new);
+        self.plug_in_ports();
         self.update_rgba_framebuffer();
     }
 
@@ -181,6 +274,7 @@ impl EinsteinRuntime {
             self.machine = None;
             return;
         };
+        self.pass_on_output();
         let mut machine = Einstein::new(rom);
         // A reset does not eject a disk, which keeps whatever the machine wrote
         // to it.
@@ -201,6 +295,7 @@ impl EinsteinRuntime {
         self.rgba_height = height;
         self.rgba_framebuffer = vec![0; (width * height * 4) as usize];
         self.machine = Some(Box::new(machine));
+        self.plug_in_ports();
         self.update_rgba_framebuffer();
     }
 
@@ -291,6 +386,7 @@ impl EinsteinRuntime {
                 )
             };
             self.time = self.time.saturating_add(ticks);
+            self.pass_on_output();
             self.update_rgba_framebuffer();
             if !one_frame || completed {
                 host.frame_sink.push_frame(FramePacket {
