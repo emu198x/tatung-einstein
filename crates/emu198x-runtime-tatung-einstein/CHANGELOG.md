@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.49.5](https://github.com/emu198x/tatung-einstein/compare/emu198x-runtime-tatung-einstein-v0.49.4...emu198x-runtime-tatung-einstein-v0.49.5) - 2027-01-02
+
+### Added
+
+- save an Einstein disk to a new file
+- export an Einstein disk with what was written to it
+
 ## [0.49.4](https://github.com/emu198x/tatung-einstein/compare/emu198x-runtime-tatung-einstein-v0.49.3...emu198x-runtime-tatung-einstein-v0.49.4) - 2026-12-31
 
 ### Added
