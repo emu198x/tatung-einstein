@@ -27,8 +27,14 @@ wires together:
 - **Keyboard:** an 8 by 8 matrix hung off the AY's I/O ports.
 - **Timers:** a Z80 CTC at ports `$28-$2F`. The MOS keeps its clock with it,
   and games time their music with it.
-- **Interrupts:** a priority chain of the keyboard, the CTC, the ADC and the
-  fire buttons.
+- **Printer port:** a Z80 PIO at ports `$30-$37`, with its strobe, `BUSY` and
+  acknowledge lines. You can plug in a printer that keeps every byte sent to it.
+- **Serial port:** an Intel 8251A at ports `$10-$17`, sending and receiving bit
+  by bit at the rates CTC channels 0 and 1 set. You can plug in a cable, read
+  what comes out and send bytes back. With no cable the chip sends nothing, as
+  its `CTS` line is not asserted.
+- **Interrupts:** a priority chain of the keyboard, the CTC, the ADC, the PIO
+  and the fire buttons.
 - **Floppy:** a WD1770 at ports `$18-$1B` with drive select at `$23`, and a
   CPCEMU DSK reader. A disk whose tracks are not a plain grid keeps each
   track's own sectors, with the IDs, deleted-data marks and CRC errors recorded
@@ -43,6 +49,11 @@ wires together:
 
 `emu198x-runtime-tatung-einstein` bridges the board to the Emu198x shell and
 saves and restores the live machine.
+
+The TC-01 has no cassette interface, so there is none here. Tatung's *Einstein
+Hardware Manual* lists every socket on the machine and none is for tape, and the
+user handbook, *An Introduction to the Tatung Einstein*, says it "uses disc
+storage only". The later Einstein 256 did have a cassette input.
 
 The crates take the MOS ROM from the caller. None ships a ROM.
 
@@ -91,8 +102,10 @@ hardware.
 | More than one drive | Synthetic disks in all four drives, each written, protected, exported, saved and ejected on its own. With the real MOS and XtalDOS, `COPY` takes a file from drive 0 to each of the others, `BACKUP` copies a disk to drive 1, and the copies work in another machine. The MOS also reads the right track when it comes back to a drive without a seek. Those are ignored by default. Board and runtime. |
 | Analogue joystick reads | The crate's own expectations. The source says the decode is adapted from MAME's `adc0844` device. Board. |
 | CTC wiring | The rates the service manual gives for the MOS's settings of channels 0 to 2. With the real MOS, an ignored test sees its clock interrupt once a second. Board. |
+| Serial port | The framing and status bits in Intel's 8251A data sheet, every asynchronous format at every clock rate, and the 11 bit times of a character at the MOS's settings. With the real MOS, Xtal BASIC and XtalDOS: `PRINT#2` and `INPUT#2`, and `COPY` to `SRL:`. Those are ignored by default. Board and runtime. |
+| Printer port | The modes, handshake and interrupts in Zilog's PIO manual. With the real MOS, Xtal BASIC and XtalDOS: `PRINT#1`, a listing, and `COPY` to `LST:`. Those are ignored by default. Board and runtime. |
 | Interrupts | A guest program written for this project, checked against the order and masks in the service manual, and the vectors its circuit diagram gives. Board. |
-| Older saves | Saves made by the 0.49.2 and 0.49.5 crates. Runtime. |
+| Older saves | Saves made by the 0.49.2, 0.49.5 and 0.49.6 crates. Runtime. |
 | Snapshots and firmware catalogue | A run-snapshot-restore round trip on a blank machine, and the profile catalogue. These check the crate's own behaviour. Runtime. |
 
 The service manual is the source the machine's comments cite for the memory
@@ -104,7 +117,7 @@ Einstein.
 Every Emu198x chip shares one issue tracker, in the
 [emulator's repository](https://github.com/emu198x/emu198x/issues?q=is%3Aissue%20is%3Aopen%20label%3Achip%3Atatung-einstein),
 where this repository's issues carry the `chip:tatung-einstein` label. This
-list was last checked against it on 31 December 2026.
+list was last checked against it on 2 January 2027.
 
 - **The keyboard is sampled once a frame.** A held key asks for an interrupt
   50 times a second. On the board it asks again as soon as software clears the
@@ -124,6 +137,12 @@ These are places where I don't know that the crates are right.
 - **The rate of the MOS's clock.** The MOS 1.2 ROM sets the CTC to interrupt
   once a second. The service manual's description says every two seconds. The
   crate follows the ROM.
+- **The printer's speed.** Tatung's manual does not give one. The printer here is
+  busy for 200 microseconds with each byte, which is the 5 KB a second of a
+  Commodore MPS 1230.
+- **The PIO when its mode is set.** Zilog's manual says only a data write raises
+  `ARDY` in output mode. MAME also raises it as the mode is set, which would
+  strobe the printer once at power-on. The crate follows the manual.
 - **Other control signals.** The drive-select `MON` signal and the PSG
   soft-reset signal's effect on the FDC reset are not qualified.
   ([emu198x#2540](https://github.com/emu198x/emu198x/issues/2540))
@@ -139,21 +158,15 @@ These are places where I don't know that the crates are right.
 
 ## Not modelled
 
-- **Cassette.** The cassette load port is not wired.
-  ([emu198x#275](https://github.com/emu198x/emu198x/issues/275))
-- **Printer and serial.** No Intel 8251 USART is wired, so there is no printer
-  or RS-232 path.
-  ([emu198x#275](https://github.com/emu198x/emu198x/issues/275))
-- **A second floppy drive.** The controller supports more drives, but only one
-  can be mounted.
-  ([emu198x#275](https://github.com/emu198x/emu198x/issues/275))
+- **The user port.** PIO port B works, but nothing can be plugged into it, so
+  its inputs read high.
+- **Parts of the 8251 and the PIO that the Einstein can't reach.** The 8251 has
+  no synchronous mode: its socket carries no clock. The PIO has no mode 2.
 - **Sector order on a plain disk.** A disk that is a plain grid is kept in
   order of sector ID. An export has that order, not the one in the image that
   was loaded. A track the image left out is exported full of zeros, which is how
   it reads. Formatting such a disk with another layout has no effect.
-- **Three more decoded blocks.** The source records these as not implemented:
-  the serial interface (`$10-$17`), ALPH (`$22`) and the PIO (`$30-$37`), with
-  the PIO's interrupts.
+- **The ALPHA LOCK light**, at port `$22`.
 - **Some DSK layouts.** The reader refuses sectors over 1,024 bytes, sectors
   whose stored length is not the one their ID gives, and sectors recorded with a
   status other than a CRC error or a deleted-data mark.

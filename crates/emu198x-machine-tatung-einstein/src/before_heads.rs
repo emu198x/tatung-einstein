@@ -3,7 +3,8 @@
 use serde::Deserialize;
 
 use super::{
-    Adc0844, Ay3_8910, CounterTimer, DriveHeads, Einstein, NUM_KEY_ROWS, Tms9918, Wd1770, Z80,
+    Adc0844, Ay3_8910, CounterTimer, DriveHeads, Einstein, NUM_KEY_ROWS, ParallelPorts, SerialPort,
+    Tms9918, Wd1770, Z80,
 };
 
 /// An [`Einstein`] as crate versions up to 0.49.5 saved it. Deserialise one,
@@ -41,6 +42,8 @@ impl From<EinsteinBeforeHeads> for Einstein {
     fn from(old: EinsteinBeforeHeads) -> Self {
         Self {
             heads: DriveHeads::shared(&old.fdc),
+            serial: SerialPort::as_the_mos_sets_it(),
+            parallel: ParallelPorts::as_the_mos_sets_them(),
             cpu: old.cpu,
             vdp: old.vdp,
             psg: old.psg,
