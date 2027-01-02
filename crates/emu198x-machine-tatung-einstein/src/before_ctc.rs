@@ -2,7 +2,9 @@
 
 use serde::Deserialize;
 
-use super::{Adc0844, Ay3_8910, CounterTimer, Einstein, NUM_KEY_ROWS, Tms9918, Wd1770, Z80};
+use super::{
+    Adc0844, Ay3_8910, CounterTimer, DriveHeads, Einstein, NUM_KEY_ROWS, Tms9918, Wd1770, Z80,
+};
 
 /// An [`Einstein`] as crate versions up to 0.49.2 saved it. Deserialise one,
 /// then convert it.
@@ -52,6 +54,7 @@ impl From<EinsteinBeforeCtc> for Einstein {
         };
         adc.result = adc.convert();
         Self {
+            heads: DriveHeads::shared(&old.fdc),
             cpu: old.cpu,
             vdp: old.vdp,
             psg: old.psg,

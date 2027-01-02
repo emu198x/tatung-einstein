@@ -151,8 +151,10 @@ use format198x_amstrad_cpc_dsk::{ContainerTrack, DiskImage, DiskSector, DiskTrac
 use serde::{Deserialize, Serialize};
 
 mod before_ctc;
+mod before_heads;
 mod timer;
 pub use before_ctc::EinsteinBeforeCtc;
+pub use before_heads::EinsteinBeforeHeads;
 use timer::CounterTimer;
 
 // Einstein's Z80A runs at 4 MHz; the TMS9918A dot clock is 5.369318 MHz.
@@ -362,6 +364,8 @@ pub struct Einstein {
     vdp_accum: i64,
     psg_phase: u8,
     frame_count: u64,
+    /// Where the heads of the drives that aren't selected are.
+    heads: DriveHeads,
     /// When `Some`, every I/O port access is appended here (debug trace).
     #[serde(skip)]
     io_trace: Option<Vec<IoEvent>>,
@@ -383,6 +387,42 @@ pub struct Einstein {
 fn fit_drives(fdc: &mut Wd1770) {
     fdc.set_head_timing(HeadTiming::wd1770((CPU_CLOCK_HZ / 1000) as u32));
     fdc.set_one_headed_drives(true);
+}
+
+/// Where each drive left its head. The controller knows only the selected one's.
+///
+/// The MOS remembers a track for each drive at `$FB58`. It puts that in the
+/// track register before each transfer, and seeks only if it isn't the track it
+/// wants, so a head has to stay put while another drive's moves.
+#[derive(Clone, Default, Serialize, Deserialize)]
+struct DriveHeads {
+    /// The drive `$23` selects, or `None` if it selects none. Then the
+    /// controller's steps reach no drive.
+    selected: Option<u8>,
+    /// Each drive's track. The selected drive's is out of date.
+    tracks: [u8; DRIVES],
+}
+
+impl DriveHeads {
+    /// One head for all the drives, as the controller has by itself.
+    fn shared(fdc: &Wd1770) -> Self {
+        Self {
+            selected: Some(fdc.drive() as u8),
+            tracks: [fdc.head_track(); DRIVES],
+        }
+    }
+
+    /// Write the drive-select bits of `$23`.
+    fn select(&mut self, fdc: &mut Wd1770, bits: u8) {
+        if let Some(drive) = self.selected {
+            self.tracks[usize::from(drive)] = fdc.head_track();
+        }
+        self.selected = (0..DRIVES as u8).rev().find(|d| bits & (1 << d) != 0);
+        if let Some(drive) = self.selected.map(usize::from) {
+            fdc.set_drive(drive);
+            fdc.set_head_track(self.tracks[drive]);
+        }
+    }
 }
 
 fn new_fdc() -> Wd1770 {
@@ -419,6 +459,7 @@ impl Einstein {
             vdp_accum: 0,
             psg_phase: 0,
             frame_count: 0,
+            heads: DriveHeads::default(),
             io_trace: None,
             ay_watch: None,
         }
@@ -743,11 +784,7 @@ impl Einstein {
             // Drive/side select latch: bits 0-3 pick a drive, bit 4 the side.
             // (MAME `einstein_state::drsel_w`.)
             0x23 => {
-                for d in 0..4 {
-                    if value & (1 << d) != 0 {
-                        self.fdc.set_drive(d);
-                    }
-                }
+                self.heads.select(&mut self.fdc, value);
                 self.fdc.set_side(value & 0x10);
             }
             port @ 0x28..=0x2F => self.ctc.write(port & 0x03, value),
@@ -1793,6 +1830,56 @@ mod tests {
                 expected[3].2.fill(0x5A);
                 assert!(sectors(&export) == expected, "drive {drive}");
             }
+        }
+    }
+
+    /// A disk whose bytes are all their track number, plus 100 on drive 1.
+    fn track_numbers(drive: u8) -> Vec<u8> {
+        let track = |track| vec![track + 100 * drive; 10 * 512];
+        (0..40).flat_map(track).collect()
+    }
+
+    /// Each drive's head stays where it is while another drive's moves. The MOS
+    /// depends on it (see [`DriveHeads`]).
+    #[test]
+    fn each_drive_keeps_its_own_head_position() {
+        let mut sys = Einstein::new(trap_rom());
+        for drive in 0..2 {
+            sys.insert_disk(drive.into(), track_numbers(drive), 10, 512, 1);
+        }
+        let seek = |sys: &mut Einstein, track| {
+            sys.io_write(0x1B, track);
+            sys.io_write(0x18, 0x10);
+            sys.fdc.run(DISK_WAIT);
+        };
+        let track_under_head = |sys: &mut Einstein| {
+            sys.io_write(0x1A, 1);
+            sys.io_write(0x18, 0x80);
+            sys.fdc.run(DISK_WAIT);
+            let byte = sys.io_read(0x1B);
+            sys.io_write(0x18, 0xD0);
+            byte
+        };
+        sys.io_write(0x23, 0x01);
+        seek(&mut sys, 20);
+        sys.io_write(0x23, 0x02);
+        seek(&mut sys, 5);
+        sys.io_write(0x23, 0x01);
+        assert_eq!(track_under_head(&mut sys), 20);
+        // A saved state has both heads.
+        let save = postcard::to_allocvec(&sys).expect("saves");
+        let mut sys: Einstein = postcard::from_bytes(&save).expect("loads");
+        sys.finish_restore();
+        sys.io_write(0x23, 0x02);
+        assert_eq!(track_under_head(&mut sys), 105);
+
+        // With no drive selected, a Restore moves no head.
+        sys.io_write(0x23, 0x00);
+        sys.io_write(0x18, 0x00);
+        sys.fdc.run(DISK_WAIT);
+        for (select, track) in [(0x02, 105), (0x01, 20)] {
+            sys.io_write(0x23, select);
+            assert_eq!(track_under_head(&mut sys), track);
         }
     }
 
