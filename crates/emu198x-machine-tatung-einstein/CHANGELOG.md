@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.49.6](https://github.com/emu198x/tatung-einstein/compare/emu198x-machine-tatung-einstein-v0.49.5...emu198x-machine-tatung-einstein-v0.49.6) - 2027-01-02
+
+### Added
+
+- give the Einstein all four of its disk drives
+
+### Fixed
+
+- read the right track when the Einstein comes back to a drive
+
 ## [0.49.5](https://github.com/emu198x/tatung-einstein/compare/emu198x-machine-tatung-einstein-v0.49.4...emu198x-machine-tatung-einstein-v0.49.5) - 2027-01-02
 
 ### Added
