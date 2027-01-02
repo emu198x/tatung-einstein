@@ -52,8 +52,18 @@ impl Model {
 
 pub const ROM_FIRMWARE_ID: &str = "tatung-einstein-mos";
 
-/// The slot of the built-in drive.
-pub(crate) const DISK_SLOT: &str = "floppy-0";
+/// The slot and name of each drive, in the order port `$23` selects them.
+///
+/// The TC01 came with drive 0. A second 3-inch drive fitted beside it, and the
+/// external disc connector took two more with their own power supply (Tatung,
+/// *Einstein Hardware Manual*, §3.2.6 and appendix B). XtalDOS calls them 0 to
+/// 3. The case has the first two as `0/A` and `1/B`.
+pub(crate) const DISK_SLOTS: [(&str, &str); 4] = [
+    ("floppy-0", "Floppy Drive 0"),
+    ("floppy-1", "Floppy Drive 1"),
+    ("floppy-2", "External Floppy Drive 2"),
+    ("floppy-3", "External Floppy Drive 3"),
+];
 
 #[must_use]
 pub fn profiles() -> Vec<MachineProfile> {
@@ -76,13 +86,17 @@ pub fn profile_for(model: Model) -> MachineProfile {
             "Einstein MOS ROM (8 KB)",
             false,
         )],
-        media_slots: vec![MediaSlot::new(
-            DISK_SLOT,
-            "Floppy Drive 0",
-            MediaKind::Disk,
-            false,
-            WritebackPolicy::InMemoryOnly,
-        )],
+        media_slots: DISK_SLOTS
+            .map(|(id, name)| {
+                MediaSlot::new(
+                    id,
+                    name,
+                    MediaKind::Disk,
+                    false,
+                    WritebackPolicy::InMemoryOnly,
+                )
+            })
+            .into(),
         capabilities: CapabilitySet::with_all([
             known_capability(emu198x_shell::capability::ids::AUDIO_OUTPUT),
             known_capability("keyboard-input"),
@@ -98,11 +112,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn profile_declares_rom_firmware_and_floppy() {
+    fn profile_declares_rom_firmware_and_four_drives() {
         let p = profile_for(Model::Einstein);
         assert_eq!(p.firmware.len(), 1);
-        assert_eq!(p.media_slots.len(), 1);
-        assert_eq!(p.media_slots[0].id, "floppy-0");
-        assert_eq!(p.media_slots[0].kind, MediaKind::Disk);
+        let slots: Vec<&str> = p.media_slots.iter().map(|slot| slot.id.as_ref()).collect();
+        assert_eq!(slots, ["floppy-0", "floppy-1", "floppy-2", "floppy-3"]);
+        for slot in &p.media_slots {
+            assert_eq!(slot.kind, MediaKind::Disk);
+            assert!(!slot.required, "an empty drive is a working machine");
+        }
     }
 }

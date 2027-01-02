@@ -6,12 +6,15 @@
 //! SG-1000 / Game Boy shape: a borrowing envelope for encode (no clone), an
 //! owning envelope for decode.
 
-use emu198x_machine_tatung_einstein::{Einstein, EinsteinBeforeCtc};
+use emu198x_machine_tatung_einstein::{Einstein, EinsteinBeforeCtc, EinsteinBeforeHeads};
 use emu198x_shell::{MachineCore, MachineError, MachineTime};
 use serde::{Deserialize, Serialize};
 
 use crate::runtime::EinsteinRuntime;
 
+/// Bumped to 10 when each drive gained its own head position. Version 9 still
+/// loads: see [`EinsteinBeforeHeads`].
+///
 /// Bumped to 9 when a disk could hold each track's own sectors, which version
 /// 8's reader would take for an empty disk. Version 8 still loads.
 ///
@@ -29,7 +32,10 @@ use crate::runtime::EinsteinRuntime;
 /// Bumped to 5 when the fictional NTSC configuration and its serialised region
 /// field were removed. The TC-01 is a PAL-only machine; accepting a version-4
 /// payload would decode the following fields at the wrong offsets.
-const SNAPSHOT_VERSION: u16 = 9;
+const SNAPSHOT_VERSION: u16 = 10;
+
+/// The last version whose drives shared one head position.
+const VERSION_BEFORE_HEADS: u16 = 9;
 
 /// The last version whose disks were all plain grids. Nothing else differs.
 const VERSION_BEFORE_RECORDED_TRACKS: u16 = 8;
@@ -74,16 +80,11 @@ pub(crate) fn decode(runtime: &mut EinsteinRuntime, bytes: &[u8]) -> Result<(), 
         }
     })?;
     let snapshot = match version {
-        VERSION_BEFORE_RECORDED_TRACKS | SNAPSHOT_VERSION => decode_as::<Einstein>(bytes)?,
-        VERSION_BEFORE_CTC => {
-            let old = decode_as::<EinsteinBeforeCtc>(bytes)?;
-            EinsteinRuntimeSnapshot {
-                version: old.version,
-                time: old.time,
-                model_id: old.model_id,
-                machine: old.machine.map(Einstein::from),
-            }
+        SNAPSHOT_VERSION => decode_as(bytes)?,
+        VERSION_BEFORE_RECORDED_TRACKS | VERSION_BEFORE_HEADS => {
+            decode_old::<EinsteinBeforeHeads>(bytes)?
         }
+        VERSION_BEFORE_CTC => decode_old::<EinsteinBeforeCtc>(bytes)?,
         _ => {
             return Err(MachineError::InvalidSnapshot {
                 reason: format!(
@@ -118,6 +119,19 @@ fn decode_as<M: for<'de> Deserialize<'de>>(
 ) -> Result<EinsteinRuntimeSnapshot<M>, MachineError> {
     postcard::from_bytes(bytes).map_err(|reason| MachineError::InvalidSnapshot {
         reason: format!("decode failed: {reason}"),
+    })
+}
+
+/// Decode a save whose machine is laid out as `M`, and bring it up to date.
+fn decode_old<M: for<'de> Deserialize<'de> + Into<Einstein>>(
+    bytes: &[u8],
+) -> Result<EinsteinRuntimeSnapshot<Einstein>, MachineError> {
+    let old = decode_as::<M>(bytes)?;
+    Ok(EinsteinRuntimeSnapshot {
+        version: old.version,
+        time: old.time,
+        model_id: old.model_id,
+        machine: old.machine.map(Into::into),
     })
 }
 

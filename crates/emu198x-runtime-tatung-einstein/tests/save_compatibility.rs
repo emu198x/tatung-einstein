@@ -1,4 +1,28 @@
-//! A save from before the machine had a CTC still loads.
+//! Saves from earlier versions still load.
+//!
+//! `fixtures/save-v9/tatung-einstein.state` was made by 0.49.5 from crates.io,
+//! the last version whose four drives shared one head position. The disk in
+//! drive 0 has one sector on each track, filled with the track's number. The
+//! ROM is this program, written for the test:
+//!
+//! ```text
+//!       LD SP,$F000
+//!       LD A,$01 : OUT ($23),A    ; drive 0
+//!       LD A,$00 : OUT ($18),A    ; Restore
+//!       CALL wait
+//!       LD A,$07 : OUT ($1B),A
+//!       LD A,$10 : OUT ($18),A    ; Seek to track 7
+//!       CALL wait
+//! loop: LD A,$01 : OUT ($23),A    ; drive 0 again, with no seek
+//!       LD A,$01 : OUT ($1A),A
+//!       LD A,$80 : OUT ($18),A    ; Read Sector
+//! data: IN A,($18) : BIT 0,A : JR Z,loop
+//!       BIT 1,A : JR Z,data
+//!       IN A,($1B) : LD ($9000),A : JR data
+//! wait: LD B,0 : DJNZ $
+//! busy: IN A,($18) : BIT 0,A : JR NZ,busy
+//!       RET
+//! ```
 //!
 //! `fixtures/save-v7/tatung-einstein.state` was made by
 //! `emu198x-runtime-tatung-einstein` 0.49.2 from crates.io. Its ROM is this
@@ -19,6 +43,7 @@ use emu198x_shell::{
     HostIo, MachineCore, MachineTime, NullAudioSink, NullFrameSink, NullTraceSink,
 };
 
+const SAVE_V9: &[u8] = include_bytes!("fixtures/save-v9/tatung-einstein.state");
 const SAVE_V7: &[u8] = include_bytes!("fixtures/save-v7/tatung-einstein.state");
 
 #[test]
@@ -32,31 +57,53 @@ fn a_version_7_save_carries_on_with_the_ctc_reset() {
     assert_eq!(seen(&runtime), [0x5A, 0x81, 0xC0], "as it was saved");
     assert!((0..4).all(|channel| !runtime.machine().expect("machine").ctc().running(channel)));
 
-    let time = runtime.time();
-    runtime
-        .run_until(
-            MachineTime::new(time.get() + 200_000),
-            &mut HostIo {
-                input_events: &[],
-                frame_sink: &mut NullFrameSink,
-                audio_sink: &mut NullAudioSink,
-                trace_sink: &mut NullTraceSink,
-            },
-        )
-        .expect("runs");
+    run(&mut runtime, 200_000);
     // A channel in reset reads 0. The stick still reads as it did.
     assert_eq!(seen(&runtime), [0x5A, 0x00, 0xC0]);
 
     // Saving it again gives a current save, which carries on the same way.
     let current = runtime.snapshot().expect("saves");
-    assert_eq!(current[0], 9);
+    assert_eq!(current[0], 10);
     let mut again = EinsteinRuntime::blank(Model::Einstein);
-    again.restore(&current).expect("version 9 loads");
+    again.restore(&current).expect("version 10 loads");
     assert_eq!(again.snapshot().expect("saves"), current);
+}
 
-    // Version 8 differs only in the disks it can hold, and this has none.
-    let mut version_8 = current.clone();
+/// Drive 0's head is where the save left it. Version 8 differs only in the
+/// disks it can hold, and it can hold this one.
+#[test]
+fn a_version_8_or_9_save_carries_on_reading_the_same_track() {
+    assert_eq!(SAVE_V9[0], 9);
+    let mut version_8 = SAVE_V9.to_vec();
     version_8[0] = 8;
-    again.restore(&version_8).expect("version 8 loads");
-    assert_eq!(again.snapshot().expect("saves"), current);
+    for save in [&version_8, SAVE_V9] {
+        let mut runtime = EinsteinRuntime::blank(Model::Einstein);
+        runtime.restore(save).expect("loads");
+        for _ in 0..2 {
+            let machine = runtime.machine_mut().expect("machine");
+            assert_eq!(machine.peek(0x9000), 7, "as it was saved");
+            machine.poke(0x9000, 0xFF);
+            run(&mut runtime, 1_000_000);
+            let machine = runtime.machine().expect("machine");
+            assert_eq!(machine.peek(0x9000), 7, "read since");
+
+            // And the same again from a current save.
+            let current = runtime.snapshot().expect("saves");
+            assert_eq!(current[0], 10);
+            runtime = EinsteinRuntime::blank(Model::Einstein);
+            runtime.restore(&current).expect("version 10 loads");
+            assert_eq!(runtime.snapshot().expect("saves"), current);
+        }
+    }
+}
+
+fn run(runtime: &mut EinsteinRuntime, tstates: u64) {
+    let mut host = HostIo {
+        input_events: &[],
+        frame_sink: &mut NullFrameSink,
+        audio_sink: &mut NullAudioSink,
+        trace_sink: &mut NullTraceSink,
+    };
+    let target = MachineTime::new(runtime.time().get() + tstates);
+    runtime.run_until(target, &mut host).expect("runs");
 }
