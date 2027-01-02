@@ -35,6 +35,9 @@ wires together:
   on them. A disk can be exported as a new DSK, with what the machine wrote to
   it. A one-sided disk ignores the side line, as the built-in drive's one
   head does.
+- **Drives:** all four the controller selects, each with its own head position.
+  The TC-01 came with drive 0 and had room for drive 1. Drives 2 and 3 were
+  external. An empty drive is the same as one that isn't there.
 - **Analogue joysticks:** an ADC0844 at port `$38`, which takes 40
   microseconds over each conversion.
 
@@ -85,10 +88,11 @@ hardware.
 | Disk boot | The real MOS and a real CPCEMU `.dsk` from the TOSEC and MAME `einstein_flop` sets. Ctrl-BREAK starts the load. Ignored by default. Board. The runtime has a test for the same keyboard route; it also needs the real MOS and is ignored by default. |
 | DSK reading | Synthetic DSK images, including malformed ones, which must fail before replacing a mounted disk. The tests name no outside source. Board and runtime. |
 | Disk export | Synthetic DSK images with odd IDs, mixed sizes, CRC errors and deleted-data marks, which must come out as they went in. With the real MOS, XtalDOS and Xtal BASIC: a saved program loads from the export in another machine, and a disk `BACKUP` formatted starts one. Those two are ignored by default. Board and runtime. |
+| More than one drive | Synthetic disks in all four drives, each written, protected, exported, saved and ejected on its own. With the real MOS and XtalDOS, `COPY` takes a file from drive 0 to each of the others, `BACKUP` copies a disk to drive 1, and the copies work in another machine. The MOS also reads the right track when it comes back to a drive without a seek. Those are ignored by default. Board and runtime. |
 | Analogue joystick reads | The crate's own expectations. The source says the decode is adapted from MAME's `adc0844` device. Board. |
 | CTC wiring | The rates the service manual gives for the MOS's settings of channels 0 to 2. With the real MOS, an ignored test sees its clock interrupt once a second. Board. |
 | Interrupts | A guest program written for this project, checked against the order and masks in the service manual, and the vectors its circuit diagram gives. Board. |
-| Older saves | A save made by the 0.49.2 crates. Runtime. |
+| Older saves | Saves made by the 0.49.2 and 0.49.5 crates. Runtime. |
 | Snapshots and firmware catalogue | A run-snapshot-restore round trip on a blank machine, and the profile catalogue. These check the crate's own behaviour. Runtime. |
 
 The service manual is the source the machine's comments cite for the memory

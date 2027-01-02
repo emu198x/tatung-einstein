@@ -2,6 +2,7 @@ use emu198x_runtime_tatung_einstein::{EinsteinRuntime, Model};
 use emu198x_shell::{MachineCore, MachineError, MediaImage, MediaKind, MediaSet, ResetKind};
 
 const SECTOR_SIZE: usize = 512;
+const DRIVES: [&str; 4] = ["floppy-0", "floppy-1", "floppy-2", "floppy-3"];
 
 /// Build a minimal extended CPCEMU DSK whose sectors each contain a distinct
 /// marker. This exercises the same container path as Einstein TOSEC media.
@@ -41,11 +42,11 @@ fn loaded_runtime() -> EinsteinRuntime {
 }
 
 #[test]
-fn profile_exposes_standard_floppy_slot() {
+fn profile_has_a_slot_for_each_drive_the_controller_selects() {
     let runtime = loaded_runtime();
-    let slot = &runtime.profile().media_slots[0];
-    assert_eq!(slot.id, "floppy-0");
-    assert_eq!(slot.kind, MediaKind::Disk);
+    let slots = &runtime.profile().media_slots;
+    assert!(slots.iter().map(|slot| slot.id.as_ref()).eq(DRIVES));
+    assert!(slots.iter().all(|slot| slot.kind == MediaKind::Disk));
 }
 
 #[test]
@@ -123,16 +124,20 @@ fn a_save_keeps_a_disk_with_unusual_sectors() {
 }
 
 fn load(runtime: &mut EinsteinRuntime, dsk: &[u8], writable: bool) {
+    load_into(runtime, "floppy-0", dsk, writable);
+}
+
+fn load_into(runtime: &mut EinsteinRuntime, slot: &'static str, dsk: &[u8], writable: bool) {
     let mut media = MediaSet::new();
-    media.push(MediaImage::new("floppy-0", MediaKind::Disk, dsk).writable(writable));
+    media.push(MediaImage::new(slot, MediaKind::Disk, dsk).writable(writable));
     runtime.load_media(&media).expect("DSK should load");
 }
 
-/// A MOS that fills sector 0 of track 0 with `$A5`.
+/// A MOS that fills sector 0 of track 0 of a drive with `$A5`.
 ///
 /// ```text
 ///       LD SP,$F000
-///       LD A,$01 : OUT ($23),A    ; drive 0
+///       LD A,$01 : OUT ($23),A    ; drive 0, or as `select` says
 ///       LD A,$00 : OUT ($18),A    ; Restore
 ///       CALL wait
 ///       LD A,$00 : OUT ($1A),A    ; sector 0
@@ -146,9 +151,13 @@ fn load(runtime: &mut EinsteinRuntime, dsk: &[u8], writable: bool) {
 ///       RET
 /// ```
 fn writing_runtime() -> EinsteinRuntime {
+    writing_to(0x01)
+}
+
+fn writing_to(select: u8) -> EinsteinRuntime {
     let mut rom = vec![0; 8 * 1024];
     let program = [
-        0x31, 0x00, 0xF0, 0x3E, 0x01, 0xD3, 0x23, 0x3E, 0x00, 0xD3, 0x18, 0xCD, 0x28, 0x00, 0x3E,
+        0x31, 0x00, 0xF0, 0x3E, select, 0xD3, 0x23, 0x3E, 0x00, 0xD3, 0x18, 0xCD, 0x28, 0x00, 0x3E,
         0x00, 0xD3, 0x1A, 0x3E, 0xA0, 0xD3, 0x18, 0xDB, 0x18, 0xCB, 0x47, 0x28, 0x0A, 0xCB, 0x4F,
         0x28, 0xF6, 0x3E, 0xA5, 0xD3, 0x1B, 0x18, 0xF0, 0x18, 0xFE, 0x06, 0x00, 0x10, 0xFE, 0xDB,
         0x18, 0xCB, 0x47, 0x20, 0xFA, 0xC9,
@@ -238,7 +247,90 @@ fn an_export_that_cannot_be_made_is_refused() {
         Err(MachineError::InvalidMedia { .. })
     ));
     assert!(matches!(
-        runtime.export_media("floppy-1", "dsk"),
+        runtime.export_media("floppy-4", "dsk"),
         Err(MachineError::UnknownMediaSlot { .. })
     ));
+}
+
+/// Four disks as an export writes them. Each has another number of tracks, so
+/// none can pass for another.
+fn different_disks() -> [Vec<u8>; 4] {
+    [3, 4, 5, 6].map(|tracks| {
+        let mut runtime = loaded_runtime();
+        load(&mut runtime, &synthetic_dsk(tracks, 10), false);
+        runtime.export_media("floppy-0", "dsk").expect("exports")
+    })
+}
+
+/// Every drive loads, protects, exports, saves, keeps and ejects its own disk.
+#[test]
+fn each_drive_has_a_disk_of_its_own() {
+    let disks = different_disks();
+    let export = |runtime: &EinsteinRuntime, slot| runtime.export_media(slot, "dsk");
+    for (drive, slot) in DRIVES.into_iter().enumerate() {
+        for writable in [false, true] {
+            let mut runtime = writing_to(1 << drive);
+            for (slot, disk) in DRIVES.into_iter().zip(&disks) {
+                assert!(export(&runtime, slot).is_err(), "{slot} is empty");
+                load_into(&mut runtime, slot, disk, writable);
+            }
+            run(&mut runtime, 150);
+            let save = runtime.snapshot().expect("saves");
+            runtime.reset(ResetKind::Hard);
+            let mut restored = EinsteinRuntime::blank(Model::Einstein);
+            restored.restore(&save).expect("loads");
+            for runtime in [&runtime, &restored] {
+                for (other, disk) in DRIVES.into_iter().zip(&disks) {
+                    let mut expected = disk.clone();
+                    if writable && other == slot {
+                        expected[0x200..0x400].fill(0xA5);
+                    }
+                    let export = export(runtime, other).expect("exports");
+                    assert!(export == expected, "{other} after writing to {slot}");
+                }
+            }
+            runtime.eject_media(slot).expect("ejects");
+            for other in DRIVES {
+                assert_eq!(export(&runtime, other).is_err(), other == slot);
+            }
+        }
+    }
+}
+
+/// Disks loaded before the ROM wait for it, each for its own drive.
+#[test]
+fn disks_loaded_before_the_rom_go_into_their_drives() {
+    let disks = different_disks();
+    let mut runtime = EinsteinRuntime::blank(Model::Einstein);
+    for (drive, slot) in DRIVES.into_iter().enumerate() {
+        load_into(&mut runtime, slot, &disks[drive], drive == 1);
+    }
+    runtime.eject_media("floppy-2").expect("ejects");
+    runtime.set_rom(vec![0; 8 * 1024]).expect("a ROM");
+    for (drive, slot) in DRIVES.into_iter().enumerate() {
+        let machine = runtime.machine().expect("machine");
+        let Some(disk) = machine.disk(drive) else {
+            assert_eq!(slot, "floppy-2");
+            continue;
+        };
+        assert_eq!(disk.is_write_protected(), drive != 1);
+        assert!(runtime.export_media(slot, "dsk").expect("exports") == disks[drive]);
+    }
+}
+
+/// Two disks are loaded together, and a bad one leaves both drives alone.
+#[test]
+fn a_set_with_a_bad_disk_loads_nothing() {
+    let dsk = synthetic_dsk(2, 10);
+    let mut runtime = loaded_runtime();
+    for (second, loads) in [(&b"not a disk"[..], false), (&dsk[..], true)] {
+        let mut media = MediaSet::new();
+        media.push(MediaImage::new("floppy-0", MediaKind::Disk, &dsk));
+        media.push(MediaImage::new("floppy-1", MediaKind::Disk, second));
+        assert_eq!(runtime.load_media(&media).is_ok(), loads);
+        for drive in 0..2 {
+            let machine = runtime.machine().expect("machine");
+            assert_eq!(machine.disk(drive).is_some(), loads);
+        }
+    }
 }

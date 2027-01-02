@@ -8,7 +8,7 @@ use emu198x_shell::{
 };
 
 use crate::input::apply_input_event;
-use crate::profiles::{DISK_SLOT, Model, ROM_FIRMWARE_ID, profile_for};
+use crate::profiles::{DISK_SLOTS, Model, ROM_FIRMWARE_ID, profile_for};
 use crate::snapshot;
 use emu198x_shell::display::Display;
 
@@ -48,13 +48,12 @@ static KEYBOARD: emu198x_shell::StandardKeyboard = emu198x_shell::StandardKeyboa
 
 /// The drive a disk slot names.
 fn disk_drive(slot: &str) -> Result<usize, MachineError> {
-    if slot == DISK_SLOT {
-        Ok(0)
-    } else {
-        Err(MachineError::UnknownMediaSlot {
+    DISK_SLOTS
+        .iter()
+        .position(|(id, _)| *id == slot)
+        .ok_or_else(|| MachineError::UnknownMediaSlot {
             slot: slot.to_owned(),
         })
-    }
 }
 
 fn invalid_media(slot: &str, reason: String) -> MachineError {
@@ -69,9 +68,9 @@ pub struct EinsteinRuntime {
     model: Model,
     machine: Option<Box<Einstein>>,
     rom_bytes: Option<Vec<u8>>,
-    /// A disk loaded before there was a machine to put it in, and whether it is
-    /// write-protected.
-    waiting_disk: Option<(Vec<u8>, bool)>,
+    /// The disk for each drive loaded before there was a machine to put it in,
+    /// and whether it is write-protected.
+    waiting_disks: [Option<(Vec<u8>, bool)>; DISK_SLOTS.len()],
     time: MachineTime,
     rgba_framebuffer: Vec<u8>,
     rgba_width: u32,
@@ -87,7 +86,7 @@ impl EinsteinRuntime {
             model,
             machine: None,
             rom_bytes: None,
-            waiting_disk: None,
+            waiting_disks: Default::default(),
             time: MachineTime::default(),
             rgba_framebuffer: Vec::new(),
             rgba_width: 0,
@@ -166,7 +165,7 @@ impl EinsteinRuntime {
     pub(crate) fn set_machine(&mut self, machine: Option<Einstein>) {
         if let Some(machine) = &machine {
             // Its drives are as they were saved.
-            self.waiting_disk = None;
+            self.waiting_disks = Default::default();
             let width = machine.framebuffer_width();
             let height = machine.framebuffer_height();
             self.rgba_width = width;
@@ -188,11 +187,13 @@ impl EinsteinRuntime {
         if let Some(old) = self.machine.as_deref_mut() {
             machine.take_disks_from(old);
         }
-        if let Some((bytes, protected)) = self.waiting_disk.take() {
-            machine
-                .insert_cpc_dsk(0, &bytes)
-                .expect("the waiting disk was validated when loaded");
-            machine.set_write_protected(0, protected);
+        for (drive, disk) in self.waiting_disks.iter_mut().enumerate() {
+            if let Some((bytes, protected)) = disk.take() {
+                machine
+                    .insert_cpc_dsk(drive, &bytes)
+                    .expect("the waiting disk was validated when loaded");
+                machine.set_write_protected(drive, protected);
+            }
         }
         let width = machine.framebuffer_width();
         let height = machine.framebuffer_height();
@@ -340,21 +341,26 @@ impl MachineCore for EinsteinRuntime {
         self.time = MachineTime::default();
     }
     fn load_media(&mut self, media: &MediaSet<'_>) -> Result<(), MachineError> {
+        // One bad disk leaves every drive as it was.
         for image in &media.images {
             let slot = image.slot.as_ref();
-            let drive = disk_drive(slot)?;
+            disk_drive(slot)?;
             if image.kind != emu198x_shell::MediaKind::Disk {
                 return Err(MachineError::UnsupportedMediaKind { kind: image.kind });
             }
-            let invalid = |reason| invalid_media(slot, reason);
+            Einstein::validate_cpc_dsk(image.bytes)
+                .map_err(|reason| invalid_media(slot, reason))?;
+        }
+        for image in &media.images {
+            let slot = image.slot.as_ref();
+            let drive = disk_drive(slot)?;
             if let Some(machine) = self.machine.as_mut() {
                 machine
                     .insert_cpc_dsk(drive, image.bytes)
-                    .map_err(invalid)?;
+                    .map_err(|reason| invalid_media(slot, reason))?;
                 machine.set_write_protected(drive, !image.writable);
             } else {
-                Einstein::validate_cpc_dsk(image.bytes).map_err(invalid)?;
-                self.waiting_disk = Some((image.bytes.to_vec(), !image.writable));
+                self.waiting_disks[drive] = Some((image.bytes.to_vec(), !image.writable));
             }
         }
         Ok(())
@@ -364,7 +370,7 @@ impl MachineCore for EinsteinRuntime {
         if let Some(machine) = self.machine.as_mut() {
             machine.eject_disk(drive);
         }
-        self.waiting_disk = None;
+        self.waiting_disks[drive] = None;
         Ok(())
     }
     fn export_media(&self, slot: &str, format: &str) -> Result<Vec<u8>, MachineError> {
